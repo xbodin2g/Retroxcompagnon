@@ -1,0 +1,6 @@
+{
+  "name": "Batocera Archive — Vidéothèque & Musée Vidéoludique",
+  "description": "Compagnon mobile PWA pour Batocera combinant vidéothèque scrapée hors-ligne et exploration historique du jeu vidéo.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

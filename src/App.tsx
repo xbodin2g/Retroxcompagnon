@@ -1,0 +1,872 @@
+import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {
+  Film,
+  FolderOpen,
+  Headphones,
+  HelpCircle,
+  Home,
+  Landmark,
+  Pause,
+  Play,
+  RefreshCw,
+  Settings,
+  SkipBack,
+  SkipForward,
+  X,
+} from 'lucide-react';
+import {AnecdotesView} from './components/AnecdotesView';
+import {BatoceraConnectSheet} from './components/BatoceraConnectSheet';
+import {ComparatorView} from './components/ComparatorView';
+import {GameDetailView} from './components/GameDetailView';
+import {HistoryMuseumView} from './components/HistoryMuseumView';
+import {HomeHubView} from './components/HomeHubView';
+import {OfflineIndicator} from './components/OfflineIndicator';
+import {QuizView} from './components/QuizView';
+import {RetroTunesView} from './components/RetroTunesView';
+import {VideoLibraryView} from './components/VideoLibraryView';
+import {
+  DEMO_DOSSIERS,
+  DEMO_EXHIBITIONS,
+  DEMO_GAMES,
+  DEMO_QUIZ,
+} from './data/demoCollection';
+import {
+  requestGlobalDirectoryPermission,
+  setGlobalBatoceraDirectoryHandle,
+  setGlobalBatoceraServerUrl,
+  useDirectoryPermissionState,
+} from './hooks/useResolvedMediaUrl';
+import {isPrivateLanUrl, type DirectoryPickerHandle} from './lib/localDirectoryParser';
+import {
+  DEFAULT_CONNECTION_CONFIG,
+  DEFAULT_QUIZ_STATS,
+  loadAllDossiersFromDb,
+  loadCachedAnecdotes,
+  loadComparisonFromDb,
+  loadDirectoryHandle,
+  loadExhibitionsFromDb,
+  loadGamesFromDb,
+  loadMetaValue,
+  saveCachedAnecdotes,
+  saveComparisonToDb,
+  saveDossierToDb,
+  saveExhibitionsToDb,
+  saveGamesToDb,
+  saveMetaValue,
+  upsertGameInDb,
+} from './lib/offlineDb';
+import type {
+  AnecdoteEntry,
+  BatoceraConnectionConfig,
+  ChiptuneTrack,
+  CuratedExhibition,
+  GameRecord,
+  HistoricalComparison,
+  HistoricalDossier,
+  QuizQuestion,
+  QuizStats,
+} from './types';
+
+type ActiveSection =
+  | 'home'
+  | 'library'
+  | 'retrotunes'
+  | 'museum'
+  | 'comparator'
+  | 'anecdotes'
+  | 'quiz';
+
+function formatPlayerTime(sec: number): string {
+  if (!Number.isFinite(sec) || sec <= 0) return '0:00';
+  const m = Math.floor(sec / 60);
+  const s = Math.floor(sec % 60);
+  return `${m}:${s < 10 ? '0' : ''}${s}`;
+}
+
+async function fetchServerLibraryState(): Promise<{
+  games: GameRecord[];
+  connectionConfig: BatoceraConnectionConfig;
+  quizStats?: QuizStats;
+} | null> {
+  try {
+    const res = await fetch('/api/library/state');
+    if (!res.ok) return null;
+    const data = (await res.json()) as {
+      state?: {
+        games?: GameRecord[];
+        connectionConfig?: BatoceraConnectionConfig;
+        quizStats?: QuizStats;
+      } | null;
+    };
+    if (data.state && Array.isArray(data.state.games) && data.state.connectionConfig) {
+      return {
+        games: data.state.games,
+        connectionConfig: data.state.connectionConfig,
+        quizStats: data.state.quizStats,
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+async function pushServerLibraryState(
+  games: GameRecord[],
+  connectionConfig: BatoceraConnectionConfig,
+  quizStats: QuizStats
+): Promise<void> {
+  try {
+    await fetch('/api/library/state', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({games, connectionConfig, quizStats}),
+    });
+  } catch {
+    // offline — IndexedDB holds local copy
+  }
+}
+
+export default function App() {
+  const [section, setSection] = useState<ActiveSection>('home');
+  const [selectedGameId, setSelectedGameId] = useState<string | null>(null);
+  const [games, setGames] = useState<GameRecord[]>(DEMO_GAMES);
+  const [dossiers, setDossiers] = useState<Record<string, HistoricalDossier>>(DEMO_DOSSIERS);
+  const [exhibitions, setExhibitions] = useState<CuratedExhibition[]>(DEMO_EXHIBITIONS);
+  const [cachedAnecdotes, setCachedAnecdotes] = useState<AnecdoteEntry[]>([]);
+  const [connectionConfig, setConnectionConfig] = useState<BatoceraConnectionConfig>(
+    DEFAULT_CONNECTION_CONFIG
+  );
+  const [quizStats, setQuizStats] = useState<QuizStats>(DEFAULT_QUIZ_STATS);
+  const [connectSheetOpen, setConnectSheetOpen] = useState(false);
+  const [syncNotice, setSyncNotice] = useState<string | null>(null);
+  const [compareSeed, setCompareSeed] = useState<{
+    gameA: GameRecord;
+    gameB?: GameRecord;
+    focusAxis?: string;
+  } | null>(null);
+  const [hydrated, setHydrated] = useState(false);
+
+  const dirPermission = useDirectoryPermissionState();
+
+  // Global RetroTunes Audio State
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const [playlist, setPlaylist] = useState<ChiptuneTrack[]>([]);
+  const [trackIndex, setTrackIndex] = useState(0);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [audioBuffering, setAudioBuffering] = useState(false);
+  const [shuffleMode, setShuffleMode] = useState(false);
+  const [audioCurrentTime, setAudioCurrentTime] = useState(0);
+  const [audioDuration, setAudioDuration] = useState(0);
+  const [audioError, setAudioError] = useState<string | null>(null);
+
+  const activeTrack = playlist[trackIndex] ?? null;
+
+  useEffect(() => {
+    setGlobalBatoceraServerUrl(connectionConfig.serverUrl || '');
+  }, [connectionConfig.serverUrl]);
+
+  useEffect(() => {
+    let cancelled = false;
+    async function hydrate() {
+      const [
+        storedGames,
+        storedDossiers,
+        storedExhibitions,
+        storedAnecdotes,
+        storedConfig,
+        storedStats,
+        storedDirHandle,
+        serverState,
+      ] = await Promise.all([
+        loadGamesFromDb(),
+        loadAllDossiersFromDb(),
+        loadExhibitionsFromDb(),
+        loadCachedAnecdotes(),
+        loadMetaValue<BatoceraConnectionConfig>('connection_config', DEFAULT_CONNECTION_CONFIG),
+        loadMetaValue<QuizStats>('quiz_stats', DEFAULT_QUIZ_STATS),
+        loadDirectoryHandle<DirectoryPickerHandle>(),
+        fetchServerLibraryState(),
+      ]);
+
+      if (cancelled) return;
+
+      if (storedDirHandle) {
+        await setGlobalBatoceraDirectoryHandle(storedDirHandle);
+      }
+
+      const idbHasRealSync =
+        storedGames.length > 0 &&
+        (storedConfig.syncMode !== 'demo' || storedGames.some((g) => g.source !== 'demo'));
+      const serverHasRealSync = Boolean(
+        serverState &&
+          serverState.games.length > 0 &&
+          (serverState.connectionConfig.syncMode !== 'demo' ||
+            serverState.games.some((g) => g.source !== 'demo'))
+      );
+
+      let chosenGames = storedGames;
+      let chosenConfig = storedConfig;
+      let chosenStats = storedStats;
+
+      if (!idbHasRealSync && serverHasRealSync && serverState) {
+        chosenGames = serverState.games;
+        chosenConfig = serverState.connectionConfig;
+        if (serverState.quizStats) chosenStats = serverState.quizStats;
+        void saveGamesToDb(chosenGames);
+        void saveMetaValue('connection_config', chosenConfig);
+      } else if (idbHasRealSync && !serverHasRealSync) {
+        void pushServerLibraryState(storedGames, storedConfig, storedStats);
+      } else if (chosenGames.length === 0) {
+        chosenGames = DEMO_GAMES;
+        await saveGamesToDb(DEMO_GAMES);
+        for (const d of Object.values(DEMO_DOSSIERS)) {
+          await saveDossierToDb(d);
+        }
+        await saveExhibitionsToDb(DEMO_EXHIBITIONS);
+      }
+
+      setGames(chosenGames);
+      if (Object.keys(storedDossiers).length > 0) {
+        setDossiers({...DEMO_DOSSIERS, ...storedDossiers});
+      }
+      if (storedExhibitions.length > 0) {
+        setExhibitions(storedExhibitions);
+      }
+      if (storedAnecdotes.length > 0) {
+        setCachedAnecdotes(storedAnecdotes);
+      }
+      setConnectionConfig(chosenConfig);
+      setGlobalBatoceraServerUrl(chosenConfig.serverUrl || '');
+      setQuizStats(chosenStats);
+      setHydrated(true);
+    }
+    void hydrate();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Keep audio element synced when tracks auto-advance
+  useEffect(() => {
+    const audio = audioRef.current;
+    if (!audio) return;
+    if (!activeTrack) {
+      audio.pause();
+      audio.removeAttribute('src');
+      setAudioBuffering(false);
+      return;
+    }
+    if (!audio.src || !audio.src.endsWith(activeTrack.streamUrl)) {
+      setAudioError(null);
+      setAudioBuffering(true);
+      audio.src = activeTrack.streamUrl;
+      audio.load();
+    }
+    if (isPlaying) {
+      void audio.play().catch(() => {
+        setIsPlaying(false);
+        setAudioBuffering(false);
+        setAudioError('Appuyez sur Lecture pour démarrer le son.');
+      });
+    } else {
+      audio.pause();
+    }
+  }, [activeTrack, isPlaying]);
+
+  const startTrackInGesture = (track: ChiptuneTrack) => {
+    const audio = audioRef.current;
+    if (!audio) return;
+    setAudioError(null);
+    setAudioBuffering(true);
+    audio.src = track.streamUrl;
+    audio.load();
+    void audio.play().catch(() => {
+      // useEffect / user tap retry handles recovery cleanly
+    });
+  };
+
+  const handlePlayTrackList = useCallback((tracks: ChiptuneTrack[], startIndex: number) => {
+    if (tracks.length === 0) return;
+    const safeIdx = Math.max(0, Math.min(startIndex, tracks.length - 1));
+    setPlaylist(tracks);
+    setTrackIndex(safeIdx);
+    setAudioCurrentTime(0);
+    setAudioDuration(0);
+    setIsPlaying(true);
+    startTrackInGesture(tracks[safeIdx]);
+  }, []);
+
+  const handleTogglePlay = useCallback(() => {
+    if (!activeTrack) return;
+    const next = !isPlaying;
+    setIsPlaying(next);
+    const audio = audioRef.current;
+    if (audio) {
+      if (next) {
+        if (!audio.src) {
+          audio.src = activeTrack.streamUrl;
+          audio.load();
+        }
+        void audio.play().catch(() => {
+          setIsPlaying(false);
+          setAudioError('Impossible de démarrer le flux audio.');
+        });
+      } else {
+        audio.pause();
+      }
+    }
+  }, [activeTrack, isPlaying]);
+
+  const handleNextTrack = useCallback(() => {
+    if (playlist.length === 0) return;
+    setAudioCurrentTime(0);
+    let nextIdx: number;
+    if (shuffleMode && playlist.length > 1) {
+      nextIdx = Math.floor(Math.random() * playlist.length);
+      if (nextIdx === trackIndex) nextIdx = (trackIndex + 1) % playlist.length;
+    } else {
+      nextIdx = (trackIndex + 1) % playlist.length;
+    }
+    setTrackIndex(nextIdx);
+    setIsPlaying(true);
+    startTrackInGesture(playlist[nextIdx]);
+  }, [playlist, shuffleMode, trackIndex]);
+
+  const handlePrevTrack = useCallback(() => {
+    if (playlist.length === 0) return;
+    if (audioCurrentTime > 3 && audioRef.current) {
+      audioRef.current.currentTime = 0;
+      setAudioCurrentTime(0);
+      return;
+    }
+    const prevIdx = (trackIndex - 1 + playlist.length) % playlist.length;
+    setTrackIndex(prevIdx);
+    setIsPlaying(true);
+    startTrackInGesture(playlist[prevIdx]);
+  }, [playlist, trackIndex, audioCurrentTime]);
+
+  const handleClosePlayer = useCallback(() => {
+    setIsPlaying(false);
+    setAudioBuffering(false);
+    setPlaylist([]);
+    setTrackIndex(0);
+    setAudioCurrentTime(0);
+    setAudioDuration(0);
+    setAudioError(null);
+  }, []);
+
+  const totalAnecdoteCount = useMemo(() => {
+    const dossierAnecdotes = Object.values(dossiers).reduce(
+      (sum, d) => sum + d.anecdotes.length,
+      0
+    );
+    return dossierAnecdotes + cachedAnecdotes.length;
+  }, [dossiers, cachedAnecdotes]);
+
+  const selectedGame = selectedGameId ? games.find((g) => g.id === selectedGameId) : undefined;
+
+  const handleSelectGame = (game: GameRecord) => {
+    setSelectedGameId(game.id);
+    window.scrollTo({top: 0, behavior: 'smooth'});
+  };
+
+  const handleNavigate = (next: ActiveSection) => {
+    setSelectedGameId(null);
+    setSection(next);
+    window.scrollTo({top: 0, behavior: 'smooth'});
+  };
+
+  const handleGamesSynced = async (
+    incoming: GameRecord[],
+    nextConfig: BatoceraConnectionConfig,
+    mergeWithExisting: boolean
+  ) => {
+    let finalGames = incoming;
+    if (mergeWithExisting) {
+      const byId = new Map<string, GameRecord>();
+      for (const g of games) byId.set(g.id, g);
+      for (const g of incoming) byId.set(g.id, g);
+      finalGames = Array.from(byId.values());
+    }
+    setGames(finalGames);
+    setConnectionConfig(nextConfig);
+    setGlobalBatoceraServerUrl(nextConfig.serverUrl || '');
+    setSelectedGameId(null);
+    setSyncNotice(
+      `${finalGames.length} fiches XML sauvegardées (${nextConfig.connectedSystems.length || 1} système(s)).`
+    );
+    await Promise.all([
+      saveGamesToDb(finalGames),
+      saveMetaValue('connection_config', nextConfig),
+      pushServerLibraryState(finalGames, nextConfig, quizStats),
+    ]);
+  };
+
+  const handleUpdateServerUrlOnly = async (
+    nextServerUrl: string,
+    ftpUser?: string,
+    ftpPass?: string
+  ) => {
+    const clean = nextServerUrl.trim().replace(/\/+$/, '');
+    const updated: BatoceraConnectionConfig = {
+      ...connectionConfig,
+      serverUrl: clean,
+      ftpUser: ftpUser !== undefined ? ftpUser.trim() : connectionConfig.ftpUser,
+      ftpPass: ftpPass !== undefined ? ftpPass : connectionConfig.ftpPass,
+    };
+    setConnectionConfig(updated);
+    setGlobalBatoceraServerUrl(clean);
+    await Promise.all([
+      saveMetaValue('connection_config', updated),
+      fetch('/api/library/config', {
+        method: 'PATCH',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          serverUrl: clean,
+          ftpUser: updated.ftpUser,
+          ftpPass: updated.ftpPass,
+        }),
+      }).catch(() => undefined),
+    ]);
+  };
+
+  const handleRestoreDemo = async () => {
+    setGames(DEMO_GAMES);
+    setDossiers(DEMO_DOSSIERS);
+    setExhibitions(DEMO_EXHIBITIONS);
+    setCachedAnecdotes([]);
+    setConnectionConfig(DEFAULT_CONNECTION_CONFIG);
+    setGlobalBatoceraServerUrl('');
+    setSelectedGameId(null);
+    await Promise.all([
+      saveGamesToDb(DEMO_GAMES),
+      saveExhibitionsToDb(DEMO_EXHIBITIONS),
+      saveCachedAnecdotes([]),
+      saveMetaValue('connection_config', DEFAULT_CONNECTION_CONFIG),
+      pushServerLibraryState(DEMO_GAMES, DEFAULT_CONNECTION_CONFIG, quizStats),
+    ]);
+  };
+
+  const handleUpdateGame = async (updated: GameRecord) => {
+    const nextGames = games.map((g) => (g.id === updated.id ? updated : g));
+    setGames(nextGames);
+    await upsertGameInDb(updated);
+    void pushServerLibraryState(nextGames, connectionConfig, quizStats);
+  };
+
+  const handleDossierLoaded = async (dossier: HistoricalDossier) => {
+    setDossiers((prev) => ({...prev, [dossier.gameId]: dossier}));
+    await saveDossierToDb(dossier);
+  };
+
+  const handleExhibitionsUpdated = async (next: CuratedExhibition[]) => {
+    setExhibitions(next);
+    await saveExhibitionsToDb(next);
+  };
+
+  const handleAnecdotesAdded = async (next: AnecdoteEntry[]) => {
+    setCachedAnecdotes(next);
+    await saveCachedAnecdotes(next);
+  };
+
+  const handleCompareWith = (gameA: GameRecord, gameB?: GameRecord, focusAxis?: string) => {
+    setCompareSeed({gameA, gameB, focusAxis});
+    setSelectedGameId(null);
+    setSection('comparator');
+    window.scrollTo({top: 0, behavior: 'smooth'});
+  };
+
+  const getCachedComparison = useCallback((aId: string, bId: string) => {
+    return loadComparisonFromDb(aId, bId);
+  }, []);
+
+  const handleSaveComparison = useCallback(async (comparison: HistoricalComparison) => {
+    await saveComparisonToDb(comparison);
+  }, []);
+
+  const handleRecordQuizAnswer = async (question: QuizQuestion, isCorrect: boolean) => {
+    const nextStreak = isCorrect ? quizStats.currentStreak + 1 : 0;
+    const nextMastered =
+      isCorrect && !quizStats.masteredGameIds.includes(question.gameId)
+        ? [...quizStats.masteredGameIds, question.gameId]
+        : quizStats.masteredGameIds;
+
+    const nextStats: QuizStats = {
+      totalAnswered: quizStats.totalAnswered + 1,
+      totalCorrect: quizStats.totalCorrect + (isCorrect ? 1 : 0),
+      currentStreak: nextStreak,
+      bestStreak: Math.max(quizStats.bestStreak, nextStreak),
+      masteredGameIds: nextMastered,
+    };
+    setQuizStats(nextStats);
+    await saveMetaValue('quiz_stats', nextStats);
+  };
+
+  const navItems: Array<{id: ActiveSection; label: string}> = [
+    {id: 'home', label: 'Accueil'},
+    {id: 'library', label: 'Vidéothèque'},
+    {id: 'retrotunes', label: 'RetroTunes'},
+    {id: 'museum', label: 'Histoire'},
+    {id: 'comparator', label: 'Parallèles'},
+    {id: 'anecdotes', label: 'Anecdotes'},
+    {id: 'quiz', label: 'Quiz'},
+  ];
+
+  const showDirPromptBanner =
+    hydrated &&
+    dirPermission === 'prompt' &&
+    (!connectionConfig.serverUrl || isPrivateLanUrl(connectionConfig.serverUrl));
+
+  return (
+    <div
+      className={`min-h-screen bg-[#070B14] text-[#EEF2FA] ${
+        activeTrack ? 'pb-36 md:pb-24' : 'pb-16 md:pb-6'
+      }`}
+    >
+      {/* Hidden Global Audio Streamer */}
+      <audio
+        ref={audioRef}
+        preload="auto"
+        onWaiting={() => setAudioBuffering(true)}
+        onCanPlay={() => setAudioBuffering(false)}
+        onPlaying={() => setAudioBuffering(false)}
+        onTimeUpdate={() => {
+          if (audioRef.current) setAudioCurrentTime(audioRef.current.currentTime);
+        }}
+        onLoadedMetadata={() => {
+          if (audioRef.current) setAudioDuration(audioRef.current.duration);
+        }}
+        onEnded={handleNextTrack}
+        onError={() => {
+          setAudioBuffering(false);
+          setIsPlaying(false);
+          setAudioError('Piste indisponible.');
+        }}
+      />
+
+      {/* Compact Midnight Blue 3-Zone Top Bar */}
+      <header className="sticky top-0 z-30 h-12 border-b border-[#94A3C4]/15 bg-[#070B14]/92 backdrop-blur-md">
+        <div className="mx-auto flex h-full max-w-7xl items-center justify-between gap-4 px-3 sm:px-5">
+          <button
+            type="button"
+            onClick={() => handleNavigate('home')}
+            className="font-editorial text-base sm:text-lg font-medium tracking-tight text-[#EEF2FA] whitespace-nowrap shrink-0 hover:text-[#5EA2F8] transition-colors"
+          >
+            Batocera Archive
+          </button>
+
+          <nav className="hidden md:flex items-center gap-4 lg:gap-5 text-xs font-medium">
+            {navItems.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => handleNavigate(item.id)}
+                className={`py-1 transition-colors whitespace-nowrap shrink-0 ${
+                  section === item.id && !selectedGame
+                    ? 'text-[#5EA2F8] border-b border-[#5EA2F8]'
+                    : 'text-[#94A3C4] hover:text-[#EEF2FA]'
+                }`}
+              >
+                {item.label}
+              </button>
+            ))}
+          </nav>
+
+          <div className="shrink-0">
+            <button
+              type="button"
+              onClick={() => setConnectSheetOpen(true)}
+              className="min-h-[36px] inline-flex items-center gap-1.5 rounded-lg border border-[#94A3C4]/20 bg-[#0E1628] px-3 text-xs font-medium text-[#EEF2FA] transition-colors hover:border-[#5EA2F8]/60 whitespace-nowrap shrink-0"
+            >
+              <Settings className="h-3.5 w-3.5 text-[#5EA2F8]" />
+              <span>Paramètres</span>
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* Main Content Container */}
+      <main className="mx-auto max-w-7xl px-3 sm:px-5 pt-3 sm:pt-4">
+        {showDirPromptBanner && (
+          <button
+            type="button"
+            onClick={() => void requestGlobalDirectoryPermission()}
+            className="mb-3 flex w-full items-center justify-between gap-3 rounded-xl border border-[#5EA2F8]/55 bg-[#15213B] px-3.5 py-2.5 text-left text-xs text-[#EEF2FA] hover:border-[#5EA2F8]"
+          >
+            <span className="flex items-center gap-2 min-w-0">
+              <FolderOpen className="h-4 w-4 text-[#5EA2F8] shrink-0" />
+              <span className="truncate">
+                Dossier Batocera mémorisé · Touchez pour réafficher vos jaquettes & vidéos
+              </span>
+            </span>
+            <span className="font-semibold text-[#5EA2F8] shrink-0">Activer</span>
+          </button>
+        )}
+
+        {syncNotice && (
+          <div className="mb-3 flex items-center justify-between gap-3 rounded-xl border border-[#5EA2F8]/40 bg-[#0E1628] px-3.5 py-2 text-xs text-[#EEF2FA]">
+            <span>{syncNotice}</span>
+            <button
+              type="button"
+              onClick={() => setSyncNotice(null)}
+              className="text-[#5EA2F8] hover:underline shrink-0"
+            >
+              OK
+            </button>
+          </div>
+        )}
+
+        {!hydrated ? (
+          <div className="py-16 text-center text-xs text-[#94A3C4]">
+            Ouverture de l’archive locale…
+          </div>
+        ) : selectedGame ? (
+          <GameDetailView
+            game={selectedGame}
+            allGames={games}
+            cachedDossier={dossiers[selectedGame.id]}
+            connectionConfig={connectionConfig}
+            activeTrack={activeTrack}
+            isPlayingAudio={isPlaying}
+            onPlayTrackList={handlePlayTrackList}
+            onToggleAudioPlay={handleTogglePlay}
+            onOpenSettings={() => setConnectSheetOpen(true)}
+            onBack={() => setSelectedGameId(null)}
+            onSelectGame={handleSelectGame}
+            onUpdateGame={handleUpdateGame}
+            onDossierLoaded={handleDossierLoaded}
+            onCompareWith={handleCompareWith}
+          />
+        ) : section === 'home' ? (
+          <HomeHubView
+            games={games}
+            dossiers={dossiers}
+            exhibitionCount={exhibitions.length}
+            anecdoteCount={totalAnecdoteCount}
+            quizStats={quizStats}
+            connectionConfig={connectionConfig}
+            onNavigate={handleNavigate}
+            onSelectGame={handleSelectGame}
+          />
+        ) : section === 'library' ? (
+          <VideoLibraryView games={games} onSelectGame={handleSelectGame} />
+        ) : section === 'retrotunes' ? (
+          <RetroTunesView
+            games={games}
+            activeTrack={activeTrack}
+            isPlaying={isPlaying}
+            audioBuffering={audioBuffering}
+            shuffleMode={shuffleMode}
+            onToggleShuffle={() => setShuffleMode((s) => !s)}
+            onPlayTrackList={handlePlayTrackList}
+            onTogglePlay={handleTogglePlay}
+          />
+        ) : section === 'museum' ? (
+          <HistoryMuseumView
+            games={games}
+            exhibitions={exhibitions}
+            onSelectGame={handleSelectGame}
+            onComparePair={(a, b, axis) => handleCompareWith(a, b, axis)}
+            onExhibitionsUpdated={handleExhibitionsUpdated}
+          />
+        ) : section === 'comparator' ? (
+          <ComparatorView
+            games={games}
+            initialPair={compareSeed}
+            getCachedComparison={getCachedComparison}
+            onSaveComparison={handleSaveComparison}
+            onSelectGame={handleSelectGame}
+          />
+        ) : section === 'anecdotes' ? (
+          <AnecdotesView
+            games={games}
+            dossiers={dossiers}
+            cachedAnecdotes={cachedAnecdotes}
+            onAnecdotesAdded={handleAnecdotesAdded}
+            onSelectGame={handleSelectGame}
+          />
+        ) : (
+          <QuizView
+            games={games}
+            starterQuestions={DEMO_QUIZ}
+            stats={quizStats}
+            onRecordAnswer={handleRecordQuizAnswer}
+            onSelectGame={handleSelectGame}
+          />
+        )}
+      </main>
+
+      {/* Persistent Compact RetroTunes Mini-Player */}
+      {activeTrack && (
+        <div className="fixed bottom-[53px] md:bottom-4 left-0 right-0 md:left-auto md:right-5 md:w-[370px] z-35 border-t md:border border-[#5EA2F8]/35 bg-[#0E1628]/96 backdrop-blur-md md:rounded-xl px-3 py-2 shadow-2xl">
+          <div className="flex items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() => handleNavigate('retrotunes')}
+              className="min-w-0 flex-1 text-left"
+            >
+              <div className="text-xs font-semibold text-[#EEF2FA] truncate">
+                {activeTrack.title}
+              </div>
+              <div className="text-[10px] text-[#5EA2F8] truncate">
+                {audioError ||
+                  (audioBuffering
+                    ? `Synthèse chiptune… (${activeTrack.albumTitle})`
+                    : activeTrack.albumTitle)}
+              </div>
+            </button>
+
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                onClick={handlePrevTrack}
+                aria-label="Piste précédente"
+                className="flex h-8 w-8 items-center justify-center rounded-lg text-[#94A3C4] hover:text-[#EEF2FA]"
+              >
+                <SkipBack className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={handleTogglePlay}
+                aria-label={isPlaying ? 'Pause' : 'Lecture'}
+                className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#5EA2F8] text-[#060B16]"
+              >
+                {audioBuffering ? (
+                  <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                ) : isPlaying ? (
+                  <Pause className="h-3.5 w-3.5 fill-current" />
+                ) : (
+                  <Play className="h-3.5 w-3.5 fill-current" />
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={handleNextTrack}
+                aria-label="Piste suivante"
+                className="flex h-8 w-8 items-center justify-center rounded-lg text-[#94A3C4] hover:text-[#EEF2FA]"
+              >
+                <SkipForward className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={handleClosePlayer}
+                aria-label="Fermer le lecteur"
+                className="flex h-8 w-8 items-center justify-center rounded-lg text-[#94A3C4] hover:text-[#EEF2FA]"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+
+          <div className="mt-1 flex items-center gap-2">
+            <span className="font-mono-tabular text-[10px] text-[#94A3C4] w-7">
+              {formatPlayerTime(audioCurrentTime)}
+            </span>
+            <input
+              type="range"
+              min={0}
+              max={audioDuration || activeTrack.durationSeconds || 100}
+              value={Math.min(
+                audioCurrentTime,
+                audioDuration || activeTrack.durationSeconds || 100
+              )}
+              onChange={(e) => {
+                const nextSec = Number(e.target.value);
+                setAudioCurrentTime(nextSec);
+                if (audioRef.current) audioRef.current.currentTime = nextSec;
+              }}
+              aria-label="Position de lecture"
+              className="h-1 flex-1 accent-[#5EA2F8] cursor-pointer"
+            />
+            <span className="font-mono-tabular text-[10px] text-[#94A3C4] w-7 text-right">
+              {formatPlayerTime(audioDuration || activeTrack.durationSeconds || 0)}
+            </span>
+          </div>
+        </div>
+      )}
+
+      {/* Mobile Bottom Thumb-Zone Navigation */}
+      <nav
+        aria-label="Navigation principale mobile"
+        className="md:hidden fixed bottom-0 left-0 right-0 z-40 border-t border-[#94A3C4]/15 bg-[#070B14]/95 backdrop-blur-md pb-safe"
+      >
+        <div className="grid grid-cols-5 h-13 items-center">
+          <button
+            type="button"
+            onClick={() => handleNavigate('home')}
+            className={`flex min-h-[44px] flex-col items-center justify-center gap-0.5 text-[10px] font-medium ${
+              section === 'home' && !selectedGame ? 'text-[#5EA2F8]' : 'text-[#94A3C4]'
+            }`}
+          >
+            <Home className="h-4 w-4" />
+            <span>Accueil</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => handleNavigate('library')}
+            className={`flex min-h-[44px] flex-col items-center justify-center gap-0.5 text-[10px] font-medium ${
+              section === 'library' && !selectedGame ? 'text-[#5EA2F8]' : 'text-[#94A3C4]'
+            }`}
+          >
+            <Film className="h-4 w-4" />
+            <span>Vidéothèque</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => handleNavigate('retrotunes')}
+            className={`flex min-h-[44px] flex-col items-center justify-center gap-0.5 text-[10px] font-medium ${
+              section === 'retrotunes' && !selectedGame ? 'text-[#5EA2F8]' : 'text-[#94A3C4]'
+            }`}
+          >
+            <Headphones className="h-4 w-4" />
+            <span>RetroTunes</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => handleNavigate('museum')}
+            className={`flex min-h-[44px] flex-col items-center justify-center gap-0.5 text-[10px] font-medium ${
+              section === 'museum' && !selectedGame ? 'text-[#5EA2F8]' : 'text-[#94A3C4]'
+            }`}
+          >
+            <Landmark className="h-4 w-4" />
+            <span>Histoire</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => handleNavigate('quiz')}
+            className={`flex min-h-[44px] flex-col items-center justify-center gap-0.5 text-[10px] font-medium ${
+              section === 'quiz' && !selectedGame ? 'text-[#5EA2F8]' : 'text-[#94A3C4]'
+            }`}
+          >
+            <HelpCircle className="h-4 w-4" />
+            <span>Quiz</span>
+          </button>
+        </div>
+      </nav>
+
+      <OfflineIndicator />
+
+      <BatoceraConnectSheet
+        isOpen={connectSheetOpen}
+        onClose={() => setConnectSheetOpen(false)}
+        config={connectionConfig}
+        currentGameCount={games.length}
+        sampleMediaUrl={(() => {
+          const candidate =
+            games.find((g) => g.source !== 'demo' && Boolean(g.image || g.video || g.thumbnail)) ||
+            games.find((g) => Boolean(g.image || g.video || g.thumbnail));
+          return candidate ? candidate.image || candidate.video || candidate.thumbnail : undefined;
+        })()}
+        onGamesSynced={handleGamesSynced}
+        onUpdateServerUrlOnly={handleUpdateServerUrlOnly}
+        onRestoreDemo={handleRestoreDemo}
+        onSyncCompleted={() => handleNavigate('library')}
+      />
+    </div>
+  );
+}
