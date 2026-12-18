@@ -428,6 +428,29 @@ export const BatoceraConnectSheet: React.FC<BatoceraConnectSheetProps> = ({
     }
   };
 
+  const describeNonJsonResponse = (res: Response, actionLabel: string): string => {
+    const relay = getApiBaseUrl();
+    if (relay) {
+      if (res.status === 524) {
+        return `Délai dépassé (HTTP 524 — timeout Cloudflare Tunnel) pendant « ${actionLabel} ». Essayez « Parcourir » ou ciblez directement un sous-dossier (/roms).`;
+      }
+      if (res.status === 502 || res.status === 503 || res.status === 504) {
+        return `Le tunnel HTTPS (${relay}) a répondu HTTP ${res.status} pendant « ${actionLabel} ». Vérifiez que « npm run dev » tourne bien sur la VM Freebox.`;
+      }
+      return `Réponse inattendue (HTTP ${res.status}) du relais Node (${relay}) pendant « ${actionLabel} ». Vérifiez que l'adresse du tunnel pointe vers http://localhost:3000.`;
+    }
+    return `La fonction « ${actionLabel} » nécessite le serveur Node (absent sur GitHub Pages seul). Configurez un relais HTTPS ci-dessus ou utilisez « JSON GitHub ».`;
+  };
+
+  const describeNetworkError = (err: unknown, actionLabel: string): string => {
+    const relay = getApiBaseUrl();
+    const raw = err instanceof Error ? err.message : String(err || '');
+    if (relay) {
+      return `Requête « ${actionLabel} » bloquée ou interrompue vers ${relay} (${raw || 'Failed to fetch'}). Causes probables : 1) la VM exécute encore une ancienne version du serveur (mettre à jour + relancer npm run dev), 2) timeout Cloudflare Tunnel (scan trop long), ou 3) blocage réseau/CORS sur le navigateur.`;
+    }
+    return `Serveur proxy Node injoignable pendant « ${actionLabel} » (${raw || 'erreur réseau'}). Sur GitHub Pages, configurez l'adresse du relais HTTPS ou utilisez « JSON GitHub ».`;
+  };
+
   const handleProbeMedia = async (targetServerUrl: string) => {
     const cleanServer = targetServerUrl.trim().replace(/\/+$/, '');
     const probeTarget = sampleMediaUrl || (cleanServer ? `${cleanServer}/snes/gamelist.xml` : '');
@@ -453,10 +476,10 @@ export const BatoceraConnectSheet: React.FC<BatoceraConnectSheetProps> = ({
       });
       const ct = res.headers.get('content-type') || '';
       if (!ct.includes('application/json')) {
-        setBackendAvailable(false);
+        if (!getApiBaseUrl()) setBackendAvailable(false);
         setProbeFeedback({
           ok: false,
-          text: 'Le test média FTPES nécessite le serveur Node (absent sur GitHub Pages seul).',
+          text: describeNonJsonResponse(res, 'test média'),
         });
         return;
       }
@@ -465,8 +488,8 @@ export const BatoceraConnectSheet: React.FC<BatoceraConnectSheetProps> = ({
         ok: Boolean(res.ok && data.ok),
         text: data.message || data.error || 'Média injoignable.',
       });
-    } catch {
-      setProbeFeedback({ok: false, text: 'Erreur réseau lors du test média.'});
+    } catch (err) {
+      setProbeFeedback({ok: false, text: describeNetworkError(err, 'test média')});
     } finally {
       setProbingMedia(false);
     }
@@ -490,25 +513,21 @@ export const BatoceraConnectSheet: React.FC<BatoceraConnectSheetProps> = ({
       });
       const ct = res.headers.get('content-type') || '';
       if (!ct.includes('application/json')) {
-        setBackendAvailable(false);
-        setErrorMessage(
-          "L'exploration FTPES/NAS nécessite le serveur proxy Node (un navigateur sur GitHub Pages ne peut pas ouvrir de connexion FTPES directe). Exportez votre base via « JSON GitHub » depuis la version serveur."
-        );
+        if (!getApiBaseUrl()) setBackendAvailable(false);
+        setErrorMessage(describeNonJsonResponse(res, 'Parcourir FTPES'));
         return;
       }
       const data = (await res.json()) as BrowseState & {error?: string};
       if (!res.ok) {
-        setErrorMessage(data.error || 'Répertoire distant inaccessible.');
+        setErrorMessage(data.error || `Répertoire distant inaccessible (HTTP ${res.status}).`);
         return;
       }
       setServerUrl(data.currentUrl);
       setMediaBaseUrl(data.currentUrl);
       setBrowseState(data);
       await rememberServerUrl(data.currentUrl);
-    } catch {
-      setErrorMessage(
-        'Serveur proxy Node injoignable. Sur GitHub Pages, utilisez l’onglet « JSON GitHub » pour charger votre archive.'
-      );
+    } catch (err) {
+      setErrorMessage(describeNetworkError(err, 'Parcourir FTPES'));
     } finally {
       setBrowsing(false);
     }
@@ -537,10 +556,8 @@ export const BatoceraConnectSheet: React.FC<BatoceraConnectSheetProps> = ({
       });
       const ct = res.headers.get('content-type') || '';
       if (!ct.includes('application/json')) {
-        setBackendAvailable(false);
-        setErrorMessage(
-          'Le scan FTPES direct est impossible sur GitHub Pages (hébergement statique sans serveur Node). Exportez votre archive depuis la prévisualisation (onglet « JSON GitHub ») et placez archive.json dans public/data/.'
-        );
+        if (!getApiBaseUrl()) setBackendAvailable(false);
+        setErrorMessage(describeNonJsonResponse(res, 'Scanner FTPES'));
         setDetectedSystems([]);
         setDetectedMode(undefined);
         return;
@@ -553,7 +570,7 @@ export const BatoceraConnectSheet: React.FC<BatoceraConnectSheetProps> = ({
         error?: string;
       };
       if (!res.ok || !data.reachable) {
-        setErrorMessage(data.error || 'Serveur Batocera inaccessible.');
+        setErrorMessage(data.error || `Serveur Batocera inaccessible (HTTP ${res.status}).`);
         setDetectedSystems([]);
         setDetectedMode(undefined);
       } else {
@@ -566,10 +583,8 @@ export const BatoceraConnectSheet: React.FC<BatoceraConnectSheetProps> = ({
           list.filter((s) => s.hasGamelist !== false).map((s) => s.name)
         );
       }
-    } catch {
-      setErrorMessage(
-        'Serveur proxy Node injoignable : le scan FTPES direct ne fonctionne pas sur GitHub Pages seul.'
-      );
+    } catch (err) {
+      setErrorMessage(describeNetworkError(err, 'Scanner FTPES'));
     } finally {
       setTesting(false);
     }
@@ -687,7 +702,7 @@ export const BatoceraConnectSheet: React.FC<BatoceraConnectSheetProps> = ({
       });
     } catch (err) {
       if ((err as Error).name !== 'AbortError') {
-        setErrorMessage('Échec de la synchronisation.');
+        setErrorMessage(describeNetworkError(err, 'Synchronisation'));
       }
     } finally {
       abortRef.current = null;

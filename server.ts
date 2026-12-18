@@ -835,17 +835,27 @@ async function fetchWithTimeout(url: string, init?: RequestInit, timeoutMs = 600
 
 async function createServer() {
   const app = express();
-  app.use(express.json({limit: '45mb'}));
 
-  // CORS middleware so a GitHub Pages frontend can call this Node relay over HTTPS
+  // CORS middleware MUST run before body parsers so preflights and body errors
+  // always include CORS headers when GitHub Pages calls this Node relay over HTTPS.
   app.use((req, res, next) => {
     const origin = req.headers.origin;
     if (origin) {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PATCH,PUT,DELETE,OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization,Range');
+      const requestedHeaders = req.headers['access-control-request-headers'];
+      res.setHeader(
+        'Access-Control-Allow-Headers',
+        typeof requestedHeaders === 'string' && requestedHeaders.trim()
+          ? requestedHeaders
+          : 'Content-Type,Authorization,Range'
+      );
       res.setHeader('Access-Control-Expose-Headers', 'Content-Length,Content-Range,Accept-Ranges');
+      res.setHeader('Access-Control-Max-Age', '86400');
+      if (req.headers['access-control-request-private-network'] === 'true') {
+        res.setHeader('Access-Control-Allow-Private-Network', 'true');
+      }
     }
     if (req.method === 'OPTIONS') {
       return res.sendStatus(204);
@@ -853,9 +863,13 @@ async function createServer() {
     next();
   });
 
+  app.use(express.json({limit: '45mb'}));
+
   app.get('/api/health', (_req, res) => {
     res.json({
       ok: true,
+      cors: true,
+      ftpesRelay: true,
       hasGeminiKey: Boolean(process.env.GEMINI_API_KEY),
     });
   });
@@ -1052,9 +1066,9 @@ async function createServer() {
         systemName,
       });
     } catch (err) {
-      return res.status(502).json({
-        error: err instanceof Error ? err.message : 'Erreur lors de la navigation distante.',
-      });
+      const msg = err instanceof Error ? err.message : 'Erreur lors de la navigation distante.';
+      console.error('[batocera/browse] error:', msg);
+      return res.status(502).json({error: msg});
     }
   });
 
@@ -1077,6 +1091,12 @@ async function createServer() {
       // 0. FTPES / FTPS / FTP server scan
       if (isFtpProtocolUrl(base)) {
         const target = parseFtpTarget(base, {user: ftpUser, password: ftpPass});
+        const scanStart = Date.now();
+        // Stay well under Cloudflare Tunnel's ~100s origin timeout (524 HTML has no CORS headers).
+        const SCAN_BUDGET_MS = 50_000;
+        console.log(
+          `[batocera/test] FTP scan start: ${target.protocol}//${target.host}:${target.port}${target.remotePath} (user=${target.user})`
+        );
         const discovered = await withFtpClient(target, async (client) => {
           const entries = await ftpListDir(client, target.remotePath);
           const prefix = target.remotePath === '/' ? '' : target.remotePath;
@@ -1127,9 +1147,14 @@ async function createServer() {
           const systems: DiscoveredRomsSystem[] = [];
           const workerCount = subdirs.length > 12 ? 2 : 1;
           let cursor = 0;
+          let hitTimeBudget = false;
 
           const scanWorker = async (workerClient: ftp.Client) => {
             while (cursor < subdirs.length) {
+              if (Date.now() - scanStart > SCAN_BUDGET_MS) {
+                hitTimeBudget = true;
+                break;
+              }
               const dirName = subdirs[cursor];
               cursor += 1;
               try {
@@ -1184,14 +1209,30 @@ async function createServer() {
           }
 
           systems.sort((a, b) => a.name.localeCompare(b.name));
-          return {mode: 'roms-dir' as const, systems};
+          return {
+            mode: 'roms-dir' as const,
+            systems,
+            partial: hitTimeBudget,
+            scannedCount: cursor,
+            totalDirs: subdirs.length,
+          };
         });
+
+        const elapsedSec = ((Date.now() - scanStart) / 1000).toFixed(1);
+        console.log(
+          `[batocera/test] FTP scan done in ${elapsedSec}s: ${discovered.systems.length} systems` +
+            (discovered.partial ? ` (partial ${discovered.scannedCount}/${discovered.totalDirs})` : '')
+        );
 
         return res.json({
           reachable: true,
           mode: discovered.mode,
           systems: discovered.systems,
-          message: `${discovered.systems.length} système(s) détecté(s) via FTPES/FTP.`,
+          partial: Boolean('partial' in discovered && discovered.partial),
+          message:
+            'partial' in discovered && discovered.partial
+              ? `${discovered.systems.length} système(s) détecté(s) (${discovered.scannedCount}/${discovered.totalDirs} dossiers scannés en ${elapsedSec}s — limite de temps atteinte pour éviter un timeout Cloudflare). Utilisez « Parcourir » ou ciblez directement le dossier /roms.`
+              : `${discovered.systems.length} système(s) détecté(s) via FTPES/FTP (${elapsedSec}s).`,
         });
       }
 
@@ -1327,6 +1368,7 @@ async function createServer() {
       }
       const message =
         err instanceof Error ? err.message : 'Impossible de joindre le serveur Batocera.';
+      console.error('[batocera/test] error:', message);
       return res.status(502).json({
         reachable: false,
         isPrivateLan: isLan,
@@ -3340,6 +3382,19 @@ Utilise exclusivement les gameId et gameName exacts de la liste fournie.`;
       return res.status(502).send(
         err instanceof Error ? err.message : 'Erreur de lecture audio.'
       );
+    }
+  });
+
+  // Ensure API errors always return JSON (with CORS headers already applied)
+  app.use('/api', (err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    const status =
+      typeof (err as {status?: number})?.status === 'number'
+        ? (err as {status: number}).status
+        : 500;
+    const msg = err instanceof Error ? err.message : 'Erreur interne du serveur Node.';
+    console.error('[api] unhandled error:', msg);
+    if (!res.headersSent) {
+      res.status(status).json({error: msg});
     }
   });
 
