@@ -837,6 +837,22 @@ async function createServer() {
   const app = express();
   app.use(express.json({limit: '45mb'}));
 
+  // CORS middleware so a GitHub Pages frontend can call this Node relay over HTTPS
+  app.use((req, res, next) => {
+    const origin = req.headers.origin;
+    if (origin) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PATCH,PUT,DELETE,OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization,Range');
+      res.setHeader('Access-Control-Expose-Headers', 'Content-Length,Content-Range,Accept-Ranges');
+    }
+    if (req.method === 'OPTIONS') {
+      return res.sendStatus(204);
+    }
+    next();
+  });
+
   app.get('/api/health', (_req, res) => {
     res.json({
       ok: true,
@@ -2661,6 +2677,103 @@ Utilise exclusivement les gameId et gameName exacts de la liste fournie.`;
     };
   }
 
+  const TITLE_STOPWORDS = new Set([
+    'the',
+    'of',
+    'and',
+    'a',
+    'an',
+    'de',
+    'la',
+    'le',
+    'les',
+    'du',
+    'des',
+    'in',
+    'on',
+    'at',
+    'to',
+    'for',
+  ]);
+
+  const NUMERAL_EQUIV: Record<string, string> = {
+    '1': 'i',
+    i: '1',
+    '2': 'ii',
+    ii: '2',
+    '3': 'iii',
+    iii: '3',
+    '4': 'iv',
+    iv: '4',
+    '5': 'v',
+    v: '5',
+    '6': 'vi',
+    vi: '6',
+    '7': 'vii',
+    vii: '7',
+    '8': 'viii',
+    viii: '8',
+    '9': 'ix',
+    ix: '9',
+    '10': 'x',
+    x: '10',
+  };
+
+  function normalizeForTitleMatch(raw: string): string {
+    return raw
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .replace(/\(.*?\)|\[.*?\]/g, ' ')
+      .replace(/['’]/g, '')
+      .replace(/[^a-z0-9]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  function getSignificantTitleTokens(normalized: string): string[] {
+    const all = normalized.split(' ').filter(Boolean);
+    const filtered = all.filter(
+      (w) => !TITLE_STOPWORDS.has(w) && (w.length >= 2 || /^\d+$/.test(w))
+    );
+    return filtered.length > 0 ? filtered : all;
+  }
+
+  function matchesGameTitleStrict(
+    candidateRaw: string,
+    queryClean: string,
+    exactPhraseOnly = false
+  ): boolean {
+    const qNorm = normalizeForTitleMatch(queryClean);
+    const cNorm = normalizeForTitleMatch(candidateRaw);
+    if (!qNorm) return true;
+    if (!cNorm) return false;
+
+    const escaped = qNorm.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const phraseRx = new RegExp(`(?:^| )${escaped}(?: |$)`);
+    if (phraseRx.test(cNorm)) return true;
+
+    const qTokens = getSignificantTitleTokens(qNorm);
+    if (exactPhraseOnly) {
+      if (qTokens.length === 0) return false;
+      const joinedPattern = qTokens
+        .map((t) => {
+          const alt = NUMERAL_EQUIV[t];
+          return alt ? `(?:${t}|${alt})` : t;
+        })
+        .join(' ');
+      return new RegExp(`(?:^| )${joinedPattern}(?: |$)`).test(cNorm);
+    }
+
+    const cTokens = new Set(cNorm.split(' ').filter(Boolean));
+    if (qTokens.length === 0) return false;
+    return qTokens.every((tok) => {
+      if (cTokens.has(tok)) return true;
+      const alt = NUMERAL_EQUIV[tok];
+      return Boolean(alt && cTokens.has(alt));
+    });
+  }
+
   // Unified RetroTunes Search: queries chiptune.app (incl. VGMRips) + Zophar's Domain + Internet Archive OSTs
   app.get('/api/chiptunes/search', async (req, res) => {
     try {
@@ -2690,12 +2803,16 @@ Utilise exclusivement les gameId et gameName exacts de la liste fournie.`;
               const foundZ: ChiptuneAlbum[] = [];
               const rowRegex = /<tr class="regularrow[^"]*">([\s\S]*?)<\/tr>/gi;
               let rm: RegExpExecArray | null;
-              while ((rm = rowRegex.exec(html)) !== null && foundZ.length < 25) {
+              while ((rm = rowRegex.exec(html)) !== null && foundZ.length < 35) {
                 const row = rm[1];
                 const linkMatch = row.match(
                   /<td class="name">\s*<a href="(\/music\/([^"/]+)\/([^"]+))">([^<]+)<\/a>/i
                 );
                 if (!linkMatch) continue;
+                const decodedTitle = decodeHtml(linkMatch[4]);
+                // Strictly require the game title to match requested query
+                if (!matchesGameTitleStrict(decodedTitle, cleanTitle, false)) continue;
+
                 const consoleMatch = row.match(/<td class="console">([^<]*)<\/td>/i);
                 const yearMatch = row.match(/<td class="year">([^<]*)<\/td>/i);
                 const machineLabel = consoleMatch
@@ -2710,7 +2827,7 @@ Utilise exclusivement les gameId et gameName exacts de la liste fournie.`;
                   .join(' · ');
                 foundZ.push({
                   identifier: `zophar:${linkMatch[2]}/${linkMatch[3]}`,
-                  title: decodeHtml(linkMatch[4]),
+                  title: decodedTitle,
                   creator: info,
                   machine: machineLabel,
                   provider: 'zophar.net',
@@ -2735,42 +2852,76 @@ Utilise exclusivement les gameId et gameName exacts de la liste fournie.`;
               };
               const folderCounts = new Map<
                 string,
-                {title: string; creator: string; machine: string; count: number; isVgmRips: boolean}
+                {
+                  title: string;
+                  creator: string;
+                  machine: string;
+                  count: number;
+                  isVgmRips: boolean;
+                  matchedByFileOnly: boolean;
+                  firstFileLabel: string;
+                }
               >();
+
               for (const item of chipData.items || []) {
                 if (!item.file) continue;
                 const ext = getFileExtension(item.file);
                 if (!isPlayableAudioExt(ext)) continue;
                 const lastSlash = item.file.lastIndexOf('/');
                 if (lastSlash <= 0) continue;
+
                 const folderPath = item.file.slice(0, lastSlash);
+                const rawFileName = item.file.slice(lastSlash + 1);
+                const fileBaseName = rawFileName.replace(/\.[^.]+$/, '').replace(/[_]+/g, ' ').trim();
                 const parts = folderPath.split('/');
                 const folderName = parts[parts.length - 1] || folderPath;
                 const rootCollection = parts[0] || 'chiptune.app';
                 const isVgmRips = rootCollection === 'VGM Rips';
+
+                const folderMatches = matchesGameTitleStrict(folderName, cleanTitle, false);
+                const fileExactMatches = matchesGameTitleStrict(fileBaseName, cleanTitle, true);
+
+                // Reject unrelated folders (e.g. "Captain Commando" whose track #18 is named "Boss 7 (Blood)")
+                if (!folderMatches && !fileExactMatches) continue;
+
                 const machineLabel =
                   isVgmRips && parts[1]
                     ? parts[1]
-                    : rootCollection.replace(/\s*\(NSFE\)/i, '');
+                    : rootCollection === 'modarchive.org' || rootCollection === 'modland.com'
+                      ? 'Amiga / Tracker'
+                      : rootCollection.replace(/\s*\(NSFE\)/i, '');
+
                 const existing = folderCounts.get(folderPath);
                 if (existing) {
                   existing.count += 1;
+                  if (folderMatches) existing.matchedByFileOnly = false;
                 } else {
                   folderCounts.set(folderPath, {
-                    title: folderName,
-                    creator: `${machineLabel} (${ext.toUpperCase()})`,
+                    title: folderMatches ? folderName : fileBaseName,
+                    creator: folderMatches
+                      ? `${machineLabel} (${ext.toUpperCase()})`
+                      : `${rootCollection} · ${folderName} (${ext.toUpperCase()})`,
                     machine: machineLabel,
                     count: 1,
                     isVgmRips,
+                    matchedByFileOnly: !folderMatches,
+                    firstFileLabel: fileBaseName,
                   });
                 }
               }
 
               return Array.from(folderCounts.entries())
-                .sort((a, b) => b[1].count - a[1].count)
+                .sort((a, b) => {
+                  if (a[1].matchedByFileOnly !== b[1].matchedByFileOnly) {
+                    return a[1].matchedByFileOnly ? 1 : -1;
+                  }
+                  return b[1].count - a[1].count;
+                })
                 .slice(0, 30)
                 .map(([folderPath, info]) => ({
-                  identifier: `chiptune:${folderPath}`,
+                  identifier: info.matchedByFileOnly
+                    ? `chiptunematch:${folderPath}||${cleanTitle}`
+                    : `chiptune:${folderPath}`,
                   title: info.title,
                   creator: `${info.creator} · ${info.isVgmRips ? 'VGMRips' : 'chiptune.app'}`,
                   machine: info.machine,
@@ -2788,24 +2939,24 @@ Utilise exclusivement les gameId et gameName exacts de la liste fournie.`;
       const [chipMatches, zopharMatches] = await Promise.all([chiptunePromise, zopharPromise]);
       albums.push(...chipMatches, ...zopharMatches);
 
-      // 2. Complement with Internet Archive OSTs (MP3/OGG)
+      // 2. Complement with Internet Archive OSTs (MP3/OGG) — strictly filtered by title
       try {
         const systemHint = system ? ` AND (${system})` : '';
         const audioConstraint =
           '(soundtrack OR ost OR music OR vgm OR chiptune OR gamerip OR spc OR nsf OR genesis OR snes OR nes OR arcade) NOT (podcast OR episode OR "Ep." OR interview OR talk)';
 
         const luceneQuery = cleanTitle
-          ? `mediatype:audio AND (title:"${cleanTitle}" OR subject:"${cleanTitle}" OR ${cleanTitle
+          ? `mediatype:audio AND (title:"${cleanTitle}" OR (${cleanTitle
               .split(' ')
               .filter((w) => w.length >= 2)
               .slice(0, 4)
               .map((w) => `title:${w}`)
-              .join(' AND ')}) AND ${audioConstraint}`
+              .join(' AND ')})) AND ${audioConstraint}`
           : `mediatype:audio AND ${audioConstraint}${systemHint}`;
 
         const searchUrl = `https://archive.org/advancedsearch.php?q=${encodeURIComponent(
           luceneQuery
-        )}&fl[]=identifier,title,creator,downloads&sort[]=downloads+desc&rows=12&output=json`;
+        )}&fl[]=identifier,title,creator,downloads&sort[]=downloads+desc&rows=18&output=json`;
 
         const iaRes = await fetchWithTimeout(searchUrl, undefined, 7000);
         if (iaRes.ok) {
@@ -2822,6 +2973,7 @@ Utilise exclusivement les gameId et gameName exacts de la liste fournie.`;
           for (const d of data?.response?.docs || []) {
             if (!d.identifier || !d.title) continue;
             const titleStr = String(d.title);
+            if (cleanTitle && !matchesGameTitleStrict(titleStr, cleanTitle, false)) continue;
             const machineLabel = extractArchiveMachineHint(titleStr);
             albums.push({
               identifier: String(d.identifier),
@@ -2960,9 +3112,14 @@ Utilise exclusivement les gameId et gameName exacts de la liste fournie.`;
         return res.json({albumTitle, tracks});
       }
 
-      // Case 1: chiptune.app directory (`chiptune:<folderPath>`)
-      if (identifier.startsWith('chiptune:')) {
-        const folderPath = identifier.slice('chiptune:'.length).replace(/^\/+/, '');
+      // Case 1: chiptune.app directory (`chiptune:<folderPath>`) or filtered file match (`chiptunematch:<folderPath>||<query>`)
+      if (identifier.startsWith('chiptune:') || identifier.startsWith('chiptunematch:')) {
+        const isFiltered = identifier.startsWith('chiptunematch:');
+        const rawPayload = isFiltered
+          ? identifier.slice('chiptunematch:'.length)
+          : identifier.slice('chiptune:'.length);
+        const [rawFolder, matchQuery = ''] = isFiltered ? rawPayload.split('||') : [rawPayload, ''];
+        const folderPath = rawFolder.replace(/^\/+/, '');
         const browseRes = await fetchWithTimeout(
           `https://chiptune.app/api/browse?path=${encodeURIComponent(`/${folderPath}`)}`,
           {headers: {'User-Agent': 'Mozilla/5.0 BatoceraArchive/1.0'}},
@@ -2977,7 +3134,7 @@ Utilise exclusivement les gameId et gameName exacts de la liste fournie.`;
           href?: string | null;
         }>;
         const parts = folderPath.split('/');
-        const albumTitle = parts[parts.length - 1] || folderPath;
+        const albumTitle = isFiltered && matchQuery ? matchQuery : parts[parts.length - 1] || folderPath;
         const collectionName = parts[0] || 'chiptune.app';
 
         const tracks: ChiptuneTrack[] = [];
@@ -2986,7 +3143,13 @@ Utilise exclusivement les gameId et gameName exacts de la liste fournie.`;
           const ext = getFileExtension(item.path);
           if (!isPlayableAudioExt(ext)) continue;
           const rawName = item.path.split('/').pop() || item.path;
-          const cleanName = rawName.replace(/\.[^.]+$/, '').replace(/^\d+[\s._-]*/, '');
+          const baseNoExt = rawName.replace(/\.[^.]+$/, '');
+          if (isFiltered && matchQuery) {
+            if (!matchesGameTitleStrict(baseNoExt.replace(/[_]+/g, ' '), matchQuery, true)) {
+              continue;
+            }
+          }
+          const cleanName = baseNoExt.replace(/^\d+[\s._-]*/, '').replace(/[_]+/g, ' ').trim();
           tracks.push({
             id: `chiptune:${item.path}`,
             albumIdentifier: identifier,

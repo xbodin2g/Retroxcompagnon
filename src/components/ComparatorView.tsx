@@ -1,5 +1,6 @@
 import React, {useEffect, useState} from 'react';
 import {GitCompareArrows, Shuffle, Sparkles} from 'lucide-react';
+import {apiUrl} from '../lib/apiClient';
 import type {GameRecord, HistoricalComparison} from '../types';
 import {GameArtwork} from './GameArtwork';
 
@@ -78,7 +79,7 @@ export const ComparatorView: React.FC<ComparatorViewProps> = ({
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch('/api/history/compare', {
+      const res = await fetch(apiUrl('/api/history/compare'), {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({

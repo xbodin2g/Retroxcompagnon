@@ -1,4 +1,5 @@
 import {useEffect, useState, useSyncExternalStore} from 'react';
+import {apiUrl, getApiBaseUrl, subscribeApiBaseUrl} from '../lib/apiClient';
 import {
   isPrivateLanUrl,
   resolveMediaLinkWithServer,
@@ -67,13 +68,15 @@ export async function requestGlobalDirectoryPermission(): Promise<boolean> {
 
 function subscribe(listener: () => void) {
   listeners.add(listener);
+  const unsubApi = subscribeApiBaseUrl(listener);
   return () => {
     listeners.delete(listener);
+    unsubApi();
   };
 }
 
 function getStoreSnapshot() {
-  return `${globalServerRootUrl}::${globalDirPerm}::${globalDirHandle?.name || ''}`;
+  return `${globalServerRootUrl}::${getApiBaseUrl()}::${globalDirPerm}::${globalDirHandle?.name || ''}`;
 }
 
 export function useDirectoryPermissionState(): DirPermState {
@@ -194,12 +197,14 @@ export function useResolvedMediaUrl(rawUrl?: string, overrideServerUrl?: string)
   }
   if (rawUrl.startsWith('batocera-rel://')) {
     if (canUsePublicServer) {
-      return resolveMediaLinkWithServer(rawUrl, activeServerUrl);
+      const resolved = resolveMediaLinkWithServer(rawUrl, activeServerUrl);
+      return resolved ? apiUrl(resolved) : undefined;
     }
     if (localBlobUrl) {
       return localBlobUrl;
     }
-    return resolveMediaLinkWithServer(rawUrl, activeServerUrl);
+    const resolved = resolveMediaLinkWithServer(rawUrl, activeServerUrl);
+    return resolved ? apiUrl(resolved) : undefined;
   }
-  return rawUrl;
+  return apiUrl(rawUrl);
 }

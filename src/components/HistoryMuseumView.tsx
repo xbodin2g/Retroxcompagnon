@@ -8,6 +8,7 @@ import {
   Layers,
   Sparkles,
 } from 'lucide-react';
+import {apiUrl} from '../lib/apiClient';
 import {
   HISTORICAL_AXIS_LABELS,
   type CuratedExhibition,
@@ -64,7 +65,7 @@ export const HistoryMuseumView: React.FC<HistoryMuseumViewProps> = ({
     setCurating(true);
     setCurateError(null);
     try {
-      const res = await fetch('/api/history/curate', {
+      const res = await fetch(apiUrl('/api/history/curate'), {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({games}),

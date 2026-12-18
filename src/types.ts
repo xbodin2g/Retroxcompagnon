@@ -198,3 +198,17 @@ export interface ChiptuneBrowseNode {
   sourceUrl?: string;
 }
 
+export interface ArchiveSnapshot {
+  format: 'batocera-archive-json';
+  version: 1;
+  exportedAt: string | null;
+  games: GameRecord[];
+  dossiers: Record<string, HistoricalDossier>;
+  comparisons: HistoricalComparison[];
+  exhibitions: CuratedExhibition[];
+  anecdotes: AnecdoteEntry[];
+  quizStats?: QuizStats;
+  connectionConfig?: Omit<BatoceraConnectionConfig, 'ftpPass'>;
+}
+
+

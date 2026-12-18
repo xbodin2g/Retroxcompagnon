@@ -157,8 +157,42 @@ export async function saveDossierToDb(dossier: HistoricalDossier): Promise<void>
   await txPromise(STORE_DOSSIERS, 'readwrite', (s) => s.put(dossier));
 }
 
+export async function saveAllDossiersToDb(
+  dossiers: Record<string, HistoricalDossier>
+): Promise<void> {
+  const list = Object.values(dossiers);
+  if (list.length === 0) return;
+  const db = await openDb();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_DOSSIERS, 'readwrite');
+      const store = tx.objectStore(STORE_DOSSIERS);
+      for (const d of list) {
+        store.put(d);
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } finally {
+    db.close();
+  }
+}
+
 function makePairKey(a: string, b: string): string {
   return [a, b].sort().join('__');
+}
+
+export async function loadAllComparisonsFromDb(): Promise<HistoricalComparison[]> {
+  try {
+    const all = await txPromise<(HistoricalComparison & {pairKey?: string})[]>(
+      STORE_COMPARISONS,
+      'readonly',
+      (s) => s.getAll()
+    );
+    return all.map(({pairKey: _pk, ...rest}) => rest);
+  } catch {
+    return [];
+  }
 }
 
 export async function loadComparisonFromDb(
@@ -181,6 +215,26 @@ export async function saveComparisonToDb(comparison: HistoricalComparison): Prom
   await txPromise(STORE_COMPARISONS, 'readwrite', (s) =>
     s.put({...comparison, pairKey: makePairKey(comparison.gameAId, comparison.gameBId)})
   );
+}
+
+export async function saveAllComparisonsToDb(
+  comparisons: HistoricalComparison[]
+): Promise<void> {
+  if (comparisons.length === 0) return;
+  const db = await openDb();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_COMPARISONS, 'readwrite');
+      const store = tx.objectStore(STORE_COMPARISONS);
+      for (const c of comparisons) {
+        store.put({...c, pairKey: makePairKey(c.gameAId, c.gameBId)});
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } finally {
+    db.close();
+  }
 }
 
 export async function loadExhibitionsFromDb(): Promise<CuratedExhibition[]> {

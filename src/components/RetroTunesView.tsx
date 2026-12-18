@@ -18,6 +18,7 @@ import {
   Search,
   Shuffle,
 } from 'lucide-react';
+import {apiUrl} from '../lib/apiClient';
 import type {ChiptuneAlbum, ChiptuneBrowseNode, ChiptuneTrack, GameRecord} from '../types';
 
 interface RetroTunesViewProps {
@@ -99,7 +100,7 @@ function getProviderBadge(provider?: ChiptuneAlbum['provider']): {
 }
 
 async function fetchJsonSafe<T>(url: string): Promise<{ok: boolean; status: number; data: T | null}> {
-  const res = await fetch(url);
+  const res = await fetch(apiUrl(url));
   const ct = res.headers.get('content-type') || '';
   if (!ct.includes('application/json')) {
     return {ok: false, status: res.status, data: null};

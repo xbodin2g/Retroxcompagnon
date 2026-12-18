@@ -1,5 +1,6 @@
 import React, {useState} from 'react';
 import {ArrowRight, Award, CheckCircle2, RotateCcw, Sparkles, XCircle} from 'lucide-react';
+import {apiUrl} from '../lib/apiClient';
 import type {GameRecord, QuizQuestion, QuizStats} from '../types';
 
 interface QuizViewProps {
@@ -69,7 +70,7 @@ export const QuizView: React.FC<QuizViewProps> = ({
     setGenerating(true);
     setError(null);
     try {
-      const res = await fetch('/api/history/quiz', {
+      const res = await fetch(apiUrl('/api/history/quiz'), {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({

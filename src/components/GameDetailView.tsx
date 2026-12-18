@@ -18,6 +18,7 @@ import {
   Tv,
 } from 'lucide-react';
 import {useResolvedMediaUrl} from '../hooks/useResolvedMediaUrl';
+import {apiUrl} from '../lib/apiClient';
 import type {
   BatoceraConnectionConfig,
   ChiptuneAlbum,
@@ -124,7 +125,7 @@ export const GameDetailView: React.FC<GameDetailViewProps> = ({
     setLoadingAudio(true);
     try {
       const tracksRes = await fetch(
-        `/api/chiptunes/tracks/${encodeURIComponent(album.identifier)}`
+        apiUrl(`/api/chiptunes/tracks/${encodeURIComponent(album.identifier)}`)
       );
       const ct = tracksRes.headers.get('content-type') || '';
       if (!ct.includes('application/json')) {
@@ -155,7 +156,7 @@ export const GameDetailView: React.FC<GameDetailViewProps> = ({
         system: game.system,
         systemName: game.systemName,
       });
-      const searchRes = await fetch(`/api/chiptunes/search?${params.toString()}`);
+      const searchRes = await fetch(apiUrl(`/api/chiptunes/search?${params.toString()}`));
       const ct = searchRes.headers.get('content-type') || '';
       if (!ct.includes('application/json')) {
         setAudioError(
@@ -181,7 +182,7 @@ export const GameDetailView: React.FC<GameDetailViewProps> = ({
     setLoadingDossier(true);
     setDossierError(null);
     try {
-      const res = await fetch('/api/history/dossier', {
+      const res = await fetch(apiUrl('/api/history/dossier'), {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({
@@ -221,7 +222,7 @@ export const GameDetailView: React.FC<GameDetailViewProps> = ({
     if (!connectionConfig.serverUrl || !game.path) return;
     setLaunchStatus('Lancement…');
     try {
-      const res = await fetch('/api/batocera/launch', {
+      const res = await fetch(apiUrl('/api/batocera/launch'), {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({

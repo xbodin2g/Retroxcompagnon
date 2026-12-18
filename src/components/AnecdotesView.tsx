@@ -1,5 +1,6 @@
 import React, {useMemo, useState} from 'react';
 import {ArrowUpRight, BookOpenText, Search, Sparkles} from 'lucide-react';
+import {apiUrl} from '../lib/apiClient';
 import type {AnecdoteEntry, GameRecord, HistoricalDossier} from '../types';
 
 interface AnecdotesViewProps {
@@ -90,7 +91,7 @@ export const AnecdotesView: React.FC<AnecdotesViewProps> = ({
     setErrorMessage(null);
     try {
       const shuffled = [...games].sort(() => Math.random() - 0.5).slice(0, 35);
-      const res = await fetch('/api/history/anecdotes', {
+      const res = await fetch(apiUrl('/api/history/anecdotes'), {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({games: shuffled, category: selectedCategory}),

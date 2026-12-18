@@ -36,11 +36,13 @@ import {
   setGlobalBatoceraServerUrl,
   useDirectoryPermissionState,
 } from './hooks/useResolvedMediaUrl';
+import {apiUrl} from './lib/apiClient';
 import {cleanAndDeduplicateGames} from './lib/catalogCleanup';
 import {isPrivateLanUrl, type DirectoryPickerHandle} from './lib/localDirectoryParser';
 import {
   DEFAULT_CONNECTION_CONFIG,
   DEFAULT_QUIZ_STATS,
+  loadAllComparisonsFromDb,
   loadAllDossiersFromDb,
   loadCachedAnecdotes,
   loadComparisonFromDb,
@@ -48,6 +50,8 @@ import {
   loadExhibitionsFromDb,
   loadGamesFromDb,
   loadMetaValue,
+  saveAllComparisonsToDb,
+  saveAllDossiersToDb,
   saveCachedAnecdotes,
   saveComparisonToDb,
   saveDossierToDb,
@@ -58,6 +62,7 @@ import {
 } from './lib/offlineDb';
 import type {
   AnecdoteEntry,
+  ArchiveSnapshot,
   BatoceraConnectionConfig,
   ChiptuneTrack,
   CuratedExhibition,
@@ -90,7 +95,7 @@ async function fetchServerLibraryState(): Promise<{
   quizStats?: QuizStats;
 } | null> {
   try {
-    const res = await fetch('/api/library/state');
+    const res = await fetch(apiUrl('/api/library/state'));
     const contentType = res.headers.get('content-type') || '';
     if (!res.ok || !contentType.includes('application/json')) return null;
     const data = (await res.json()) as {
@@ -113,13 +118,53 @@ async function fetchServerLibraryState(): Promise<{
   }
 }
 
+async function fetchBundledArchiveJson(): Promise<ArchiveSnapshot | null> {
+  try {
+    const res = await fetch('./data/archive.json', {cache: 'no-cache'});
+    const contentType = res.headers.get('content-type') || '';
+    if (!res.ok || !contentType.includes('application/json')) return null;
+    const data = (await res.json()) as ArchiveSnapshot;
+    if (data && Array.isArray(data.games) && data.games.length > 0) {
+      return data;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function sanitizeConfigForGitHub(
+  config: BatoceraConnectionConfig
+): Omit<BatoceraConnectionConfig, 'ftpPass'> {
+  let safeUrl = config.serverUrl || '';
+  if (safeUrl) {
+    try {
+      const u = new URL(safeUrl);
+      if (u.password) u.password = '';
+      if (u.username && /^(ftpes|ftps|ftp):$/i.test(u.protocol)) {
+        u.username = '';
+      }
+      safeUrl = u.toString().replace(/\/+$/, '');
+    } catch {
+      safeUrl = safeUrl.replace(/\/\/[^/@\s]+:[^/@\s]+@/, '//');
+    }
+  }
+  return {
+    serverUrl: safeUrl,
+    ftpUser: undefined,
+    lastSyncedAt: config.lastSyncedAt,
+    connectedSystems: config.connectedSystems || [],
+    syncMode: config.syncMode,
+  };
+}
+
 async function pushServerLibraryState(
   games: GameRecord[],
   connectionConfig: BatoceraConnectionConfig,
   quizStats: QuizStats
 ): Promise<void> {
   try {
-    await fetch('/api/library/state', {
+    await fetch(apiUrl('/api/library/state'), {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({games, connectionConfig, quizStats}),
@@ -136,6 +181,7 @@ export default function App() {
   const [dossiers, setDossiers] = useState<Record<string, HistoricalDossier>>(DEMO_DOSSIERS);
   const [exhibitions, setExhibitions] = useState<CuratedExhibition[]>(DEMO_EXHIBITIONS);
   const [cachedAnecdotes, setCachedAnecdotes] = useState<AnecdoteEntry[]>([]);
+  const [comparisonCount, setComparisonCount] = useState(0);
   const [connectionConfig, setConnectionConfig] = useState<BatoceraConnectionConfig>(
     DEFAULT_CONNECTION_CONFIG
   );
@@ -175,21 +221,27 @@ export default function App() {
       const [
         storedGames,
         storedDossiers,
+        storedComparisons,
         storedExhibitions,
         storedAnecdotes,
         storedConfig,
         storedStats,
         storedDirHandle,
+        lastJsonExportedAt,
         serverState,
+        bundledJson,
       ] = await Promise.all([
         loadGamesFromDb(),
         loadAllDossiersFromDb(),
+        loadAllComparisonsFromDb(),
         loadExhibitionsFromDb(),
         loadCachedAnecdotes(),
         loadMetaValue<BatoceraConnectionConfig>('connection_config', DEFAULT_CONNECTION_CONFIG),
         loadMetaValue<QuizStats>('quiz_stats', DEFAULT_QUIZ_STATS),
         loadDirectoryHandle<DirectoryPickerHandle>(),
+        loadMetaValue<string>('last_json_exported_at', ''),
         fetchServerLibraryState(),
+        fetchBundledArchiveJson(),
       ]);
 
       if (cancelled) return;
@@ -209,10 +261,60 @@ export default function App() {
       );
 
       let chosenGames = storedGames;
+      let chosenDossiers: Record<string, HistoricalDossier> = {...DEMO_DOSSIERS, ...storedDossiers};
+      let chosenExhibitions = storedExhibitions.length > 0 ? storedExhibitions : DEMO_EXHIBITIONS;
+      let chosenAnecdotes = storedAnecdotes;
       let chosenConfig = storedConfig;
       let chosenStats = storedStats;
+      let chosenComparisonCount = storedComparisons.length;
 
-      if (!idbHasRealSync && serverHasRealSync && serverState) {
+      const bundledIsNewer = Boolean(
+        bundledJson &&
+          bundledJson.games.length > 0 &&
+          (!idbHasRealSync ||
+            (bundledJson.exportedAt &&
+              (!lastJsonExportedAt || bundledJson.exportedAt > lastJsonExportedAt)))
+      );
+
+      if (bundledIsNewer && bundledJson && !serverHasRealSync) {
+        chosenGames = cleanAndDeduplicateGames(bundledJson.games);
+        chosenDossiers = {...DEMO_DOSSIERS, ...(bundledJson.dossiers || {}), ...storedDossiers};
+        if (Array.isArray(bundledJson.exhibitions) && bundledJson.exhibitions.length > 0) {
+          chosenExhibitions = bundledJson.exhibitions;
+        }
+        if (Array.isArray(bundledJson.anecdotes) && bundledJson.anecdotes.length > 0) {
+          chosenAnecdotes = bundledJson.anecdotes;
+        }
+        if (bundledJson.quizStats) {
+          chosenStats = bundledJson.quizStats;
+        }
+        chosenConfig = {
+          serverUrl: bundledJson.connectionConfig?.serverUrl || storedConfig.serverUrl || '',
+          ftpUser: storedConfig.ftpUser,
+          ftpPass: storedConfig.ftpPass,
+          lastSyncedAt:
+            bundledJson.connectionConfig?.lastSyncedAt || bundledJson.exportedAt || undefined,
+          connectedSystems: bundledJson.connectionConfig?.connectedSystems || [],
+          syncMode: bundledJson.connectionConfig?.syncMode || 'xml',
+        };
+        const bundledComparisons = Array.isArray(bundledJson.comparisons)
+          ? bundledJson.comparisons
+          : [];
+        chosenComparisonCount = Math.max(chosenComparisonCount, bundledComparisons.length);
+
+        await Promise.all([
+          saveGamesToDb(chosenGames),
+          saveAllDossiersToDb(bundledJson.dossiers || {}),
+          saveAllComparisonsToDb(bundledComparisons),
+          saveExhibitionsToDb(chosenExhibitions),
+          saveCachedAnecdotes(chosenAnecdotes),
+          saveMetaValue('connection_config', chosenConfig),
+          saveMetaValue('quiz_stats', chosenStats),
+          bundledJson.exportedAt
+            ? saveMetaValue('last_json_exported_at', bundledJson.exportedAt)
+            : Promise.resolve(),
+        ]);
+      } else if (!idbHasRealSync && serverHasRealSync && serverState) {
         chosenGames = cleanAndDeduplicateGames(serverState.games);
         chosenConfig = serverState.connectionConfig;
         if (serverState.quizStats) chosenStats = serverState.quizStats;
@@ -243,15 +345,10 @@ export default function App() {
       }
 
       setGames(chosenGames);
-      if (Object.keys(storedDossiers).length > 0) {
-        setDossiers({...DEMO_DOSSIERS, ...storedDossiers});
-      }
-      if (storedExhibitions.length > 0) {
-        setExhibitions(storedExhibitions);
-      }
-      if (storedAnecdotes.length > 0) {
-        setCachedAnecdotes(storedAnecdotes);
-      }
+      setDossiers(chosenDossiers);
+      setExhibitions(chosenExhibitions);
+      setCachedAnecdotes(chosenAnecdotes);
+      setComparisonCount(chosenComparisonCount);
       setConnectionConfig(chosenConfig);
       setGlobalBatoceraServerUrl(chosenConfig.serverUrl || '');
       setQuizStats(chosenStats);
@@ -273,10 +370,11 @@ export default function App() {
       setAudioBuffering(false);
       return;
     }
-    if (!audio.src || !audio.src.endsWith(activeTrack.streamUrl)) {
+    const targetUrl = apiUrl(activeTrack.streamUrl);
+    if (!audio.src || (audio.src !== targetUrl && !audio.src.endsWith(activeTrack.streamUrl))) {
       setAudioError(null);
       setAudioBuffering(true);
-      audio.src = activeTrack.streamUrl;
+      audio.src = targetUrl;
       audio.load();
     }
     if (isPlaying) {
@@ -295,7 +393,7 @@ export default function App() {
     if (!audio) return;
     setAudioError(null);
     setAudioBuffering(true);
-    audio.src = track.streamUrl;
+    audio.src = apiUrl(track.streamUrl);
     audio.load();
     void audio.play().catch(() => {
       // useEffect / user tap retry handles recovery cleanly
@@ -321,7 +419,7 @@ export default function App() {
     if (audio) {
       if (next) {
         if (!audio.src) {
-          audio.src = activeTrack.streamUrl;
+          audio.src = apiUrl(activeTrack.streamUrl);
           audio.load();
         }
         void audio.play().catch(() => {
@@ -452,7 +550,7 @@ export default function App() {
     setGlobalBatoceraServerUrl(clean);
     await Promise.all([
       saveMetaValue('connection_config', updated),
-      fetch('/api/library/config', {
+      fetch(apiUrl('/api/library/config'), {
         method: 'PATCH',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({
@@ -516,7 +614,79 @@ export default function App() {
 
   const handleSaveComparison = useCallback(async (comparison: HistoricalComparison) => {
     await saveComparisonToDb(comparison);
+    const all = await loadAllComparisonsFromDb();
+    setComparisonCount(all.length);
   }, []);
+
+  const handleBuildArchiveSnapshot = useCallback(async (): Promise<ArchiveSnapshot> => {
+    const comparisons = await loadAllComparisonsFromDb();
+    return {
+      format: 'batocera-archive-json',
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      games: cleanAndDeduplicateGames(games),
+      dossiers,
+      comparisons,
+      exhibitions,
+      anecdotes: cachedAnecdotes,
+      quizStats,
+      connectionConfig: sanitizeConfigForGitHub(connectionConfig),
+    };
+  }, [games, dossiers, exhibitions, cachedAnecdotes, quizStats, connectionConfig]);
+
+  const handleImportArchiveSnapshot = useCallback(
+    async (snapshot: ArchiveSnapshot) => {
+      const cleanedGames = cleanAndDeduplicateGames(snapshot.games || []);
+      const nextDossiers = {...DEMO_DOSSIERS, ...(snapshot.dossiers || {})};
+      const nextComparisons = Array.isArray(snapshot.comparisons) ? snapshot.comparisons : [];
+      const nextExhibitions =
+        Array.isArray(snapshot.exhibitions) && snapshot.exhibitions.length > 0
+          ? snapshot.exhibitions
+          : exhibitions;
+      const nextAnecdotes = Array.isArray(snapshot.anecdotes)
+        ? snapshot.anecdotes
+        : cachedAnecdotes;
+      const nextStats = snapshot.quizStats || quizStats;
+      const nextConfig: BatoceraConnectionConfig = {
+        serverUrl: snapshot.connectionConfig?.serverUrl || connectionConfig.serverUrl || '',
+        ftpUser: connectionConfig.ftpUser,
+        ftpPass: connectionConfig.ftpPass,
+        lastSyncedAt:
+          snapshot.connectionConfig?.lastSyncedAt ||
+          snapshot.exportedAt ||
+          new Date().toISOString(),
+        connectedSystems:
+          snapshot.connectionConfig?.connectedSystems ||
+          Array.from(new Set(cleanedGames.map((g) => g.system))),
+        syncMode: snapshot.connectionConfig?.syncMode || 'xml',
+      };
+
+      setGames(cleanedGames);
+      setDossiers(nextDossiers);
+      setExhibitions(nextExhibitions);
+      setCachedAnecdotes(nextAnecdotes);
+      setComparisonCount(nextComparisons.length);
+      setQuizStats(nextStats);
+      setConnectionConfig(nextConfig);
+      setGlobalBatoceraServerUrl(nextConfig.serverUrl || '');
+      setSelectedGameId(null);
+
+      await Promise.all([
+        saveGamesToDb(cleanedGames),
+        saveAllDossiersToDb(snapshot.dossiers || {}),
+        saveAllComparisonsToDb(nextComparisons),
+        saveExhibitionsToDb(nextExhibitions),
+        saveCachedAnecdotes(nextAnecdotes),
+        saveMetaValue('connection_config', nextConfig),
+        saveMetaValue('quiz_stats', nextStats),
+        snapshot.exportedAt
+          ? saveMetaValue('last_json_exported_at', snapshot.exportedAt)
+          : Promise.resolve(),
+        pushServerLibraryState(cleanedGames, nextConfig, nextStats),
+      ]);
+    },
+    [exhibitions, cachedAnecdotes, quizStats, connectionConfig]
+  );
 
   const handleRecordQuizAnswer = async (question: QuizQuestion, isCorrect: boolean) => {
     const nextStreak = isCorrect ? quizStats.currentStreak + 1 : 0;
@@ -897,6 +1067,9 @@ export default function App() {
         onClose={() => setConnectSheetOpen(false)}
         config={connectionConfig}
         currentGameCount={games.length}
+        dossierCount={Object.keys(dossiers).length}
+        comparisonCount={comparisonCount}
+        anecdoteCount={totalAnecdoteCount}
         sampleMediaUrl={(() => {
           const candidate =
             games.find((g) => g.source !== 'demo' && Boolean(g.image || g.video || g.thumbnail)) ||
@@ -905,6 +1078,8 @@ export default function App() {
         })()}
         onGamesSynced={handleGamesSynced}
         onUpdateServerUrlOnly={handleUpdateServerUrlOnly}
+        onBuildArchiveSnapshot={handleBuildArchiveSnapshot}
+        onImportArchiveSnapshot={handleImportArchiveSnapshot}
         onRestoreDemo={handleRestoreDemo}
         onSyncCompleted={() => handleNavigate('library')}
       />

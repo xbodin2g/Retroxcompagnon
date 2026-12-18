@@ -1,9 +1,12 @@
 import React, {useEffect, useRef, useState} from 'react';
 import {
+  AlertTriangle,
   ArrowRight,
   CheckCircle2,
   ChevronRight,
   CornerLeftUp,
+  Database,
+  Download,
   ExternalLink,
   FileCode2,
   Folder,
@@ -17,6 +20,7 @@ import {
   X,
 } from 'lucide-react';
 import {setGlobalBatoceraDirectoryHandle} from '../hooks/useResolvedMediaUrl';
+import {apiUrl, getApiBaseUrl, setApiBaseUrl} from '../lib/apiClient';
 import {
   canUseNativeDirectoryPicker,
   isPrivateLanUrl,
@@ -28,7 +32,7 @@ import {
   type XmlScanProgress,
 } from '../lib/localDirectoryParser';
 import {loadMetaValue, saveDirectoryHandle, saveMetaValue} from '../lib/offlineDb';
-import type {BatoceraConnectionConfig, GameRecord} from '../types';
+import type {ArchiveSnapshot, BatoceraConnectionConfig, GameRecord} from '../types';
 import {PWAInstallButton} from './PWAInstallButton';
 
 interface BatoceraConnectSheetProps {
@@ -36,6 +40,9 @@ interface BatoceraConnectSheetProps {
   onClose: () => void;
   config: BatoceraConnectionConfig;
   currentGameCount: number;
+  dossierCount: number;
+  comparisonCount: number;
+  anecdoteCount: number;
   sampleMediaUrl?: string;
   onGamesSynced: (
     games: GameRecord[],
@@ -47,6 +54,8 @@ interface BatoceraConnectSheetProps {
     ftpUser?: string,
     ftpPass?: string
   ) => Promise<void>;
+  onBuildArchiveSnapshot: () => Promise<ArchiveSnapshot>;
+  onImportArchiveSnapshot: (snapshot: ArchiveSnapshot) => Promise<void>;
   onRestoreDemo: () => Promise<void>;
   onSyncCompleted?: () => void;
 }
@@ -104,13 +113,24 @@ export const BatoceraConnectSheet: React.FC<BatoceraConnectSheetProps> = ({
   onClose,
   config,
   currentGameCount,
+  dossierCount,
+  comparisonCount,
+  anecdoteCount,
   sampleMediaUrl,
   onGamesSynced,
   onUpdateServerUrlOnly,
+  onBuildArchiveSnapshot,
+  onImportArchiveSnapshot,
   onRestoreDemo,
   onSyncCompleted,
 }) => {
-  const [tab, setTab] = useState<'folder' | 'server' | 'xml'>('folder');
+  const [tab, setTab] = useState<'folder' | 'server' | 'xml' | 'json'>('folder');
+  const [backendAvailable, setBackendAvailable] = useState<boolean | null>(null);
+  const [relayInput, setRelayInput] = useState(getApiBaseUrl());
+  const [relayTesting, setRelayTesting] = useState(false);
+  const [relayFeedback, setRelayFeedback] = useState<{ok: boolean; text: string} | null>(null);
+  const [jsonBusy, setJsonBusy] = useState(false);
+  const [jsonUrlInput, setJsonUrlInput] = useState('./data/archive.json');
   const [mergeMode, setMergeMode] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -171,7 +191,49 @@ export const BatoceraConnectSheet: React.FC<BatoceraConnectSheetProps> = ({
     void loadMetaValue<string[]>('recent_servers', []).then((list) => {
       setRecentServers(list);
     });
+    setRelayInput(getApiBaseUrl());
+    setRelayFeedback(null);
+    void fetch(apiUrl('/api/health'))
+      .then((res) => {
+        const ct = res.headers.get('content-type') || '';
+        setBackendAvailable(res.ok && ct.includes('application/json'));
+      })
+      .catch(() => setBackendAvailable(false));
   }, [isOpen, config.serverUrl, config.ftpUser, config.ftpPass]);
+
+  const handleSaveAndTestRelay = async () => {
+    setRelayTesting(true);
+    setRelayFeedback(null);
+    const cleaned = setApiBaseUrl(relayInput);
+    setRelayInput(cleaned);
+    try {
+      const res = await fetch(apiUrl('/api/health'));
+      const ct = res.headers.get('content-type') || '';
+      if (res.ok && ct.includes('application/json')) {
+        setBackendAvailable(true);
+        setRelayFeedback({
+          ok: true,
+          text: cleaned
+            ? `Relais Node HTTPS connecté (${cleaned}) — images, vidéos et FTPES actifs !`
+            : 'Serveur local Node connecté.',
+        });
+      } else {
+        setBackendAvailable(false);
+        setRelayFeedback({
+          ok: false,
+          text: 'Aucun serveur Node trouvé à cette adresse.',
+        });
+      }
+    } catch {
+      setBackendAvailable(false);
+      setRelayFeedback({
+        ok: false,
+        text: 'Connexion impossible. Vérifiez que le tunnel HTTPS (Cloudflare Tunnel / Tailscale Funnel / Caddy) pointe vers le port 3000 de la VM.',
+      });
+    } finally {
+      setRelayTesting(false);
+    }
+  };
 
   if (!isOpen) return null;
 
@@ -379,7 +441,7 @@ export const BatoceraConnectSheet: React.FC<BatoceraConnectSheetProps> = ({
     setProbingMedia(true);
     setProbeFeedback(null);
     try {
-      const res = await fetch('/api/batocera/probe-media', {
+      const res = await fetch(apiUrl('/api/batocera/probe-media'), {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({
@@ -389,6 +451,15 @@ export const BatoceraConnectSheet: React.FC<BatoceraConnectSheetProps> = ({
           ftpPass: ftpPass || undefined,
         }),
       });
+      const ct = res.headers.get('content-type') || '';
+      if (!ct.includes('application/json')) {
+        setBackendAvailable(false);
+        setProbeFeedback({
+          ok: false,
+          text: 'Le test média FTPES nécessite le serveur Node (absent sur GitHub Pages seul).',
+        });
+        return;
+      }
       const data = (await res.json()) as {ok?: boolean; message?: string; error?: string};
       setProbeFeedback({
         ok: Boolean(res.ok && data.ok),
@@ -408,7 +479,7 @@ export const BatoceraConnectSheet: React.FC<BatoceraConnectSheetProps> = ({
     setStatusMessage(null);
     setBrowsing(true);
     try {
-      const res = await fetch('/api/batocera/browse', {
+      const res = await fetch(apiUrl('/api/batocera/browse'), {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({
@@ -417,6 +488,14 @@ export const BatoceraConnectSheet: React.FC<BatoceraConnectSheetProps> = ({
           ftpPass: ftpPass || undefined,
         }),
       });
+      const ct = res.headers.get('content-type') || '';
+      if (!ct.includes('application/json')) {
+        setBackendAvailable(false);
+        setErrorMessage(
+          "L'exploration FTPES/NAS nécessite le serveur proxy Node (un navigateur sur GitHub Pages ne peut pas ouvrir de connexion FTPES directe). Exportez votre base via « JSON GitHub » depuis la version serveur."
+        );
+        return;
+      }
       const data = (await res.json()) as BrowseState & {error?: string};
       if (!res.ok) {
         setErrorMessage(data.error || 'Répertoire distant inaccessible.');
@@ -427,7 +506,9 @@ export const BatoceraConnectSheet: React.FC<BatoceraConnectSheetProps> = ({
       setBrowseState(data);
       await rememberServerUrl(data.currentUrl);
     } catch {
-      setErrorMessage('Erreur réseau lors de l’exploration.');
+      setErrorMessage(
+        'Serveur proxy Node injoignable. Sur GitHub Pages, utilisez l’onglet « JSON GitHub » pour charger votre archive.'
+      );
     } finally {
       setBrowsing(false);
     }
@@ -444,7 +525,7 @@ export const BatoceraConnectSheet: React.FC<BatoceraConnectSheetProps> = ({
       .filter(Boolean);
 
     try {
-      const res = await fetch('/api/batocera/test', {
+      const res = await fetch(apiUrl('/api/batocera/test'), {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({
@@ -454,6 +535,16 @@ export const BatoceraConnectSheet: React.FC<BatoceraConnectSheetProps> = ({
           ftpPass: ftpPass || undefined,
         }),
       });
+      const ct = res.headers.get('content-type') || '';
+      if (!ct.includes('application/json')) {
+        setBackendAvailable(false);
+        setErrorMessage(
+          'Le scan FTPES direct est impossible sur GitHub Pages (hébergement statique sans serveur Node). Exportez votre archive depuis la prévisualisation (onglet « JSON GitHub ») et placez archive.json dans public/data/.'
+        );
+        setDetectedSystems([]);
+        setDetectedMode(undefined);
+        return;
+      }
       const data = (await res.json()) as {
         reachable?: boolean;
         mode?: 'es-json' | 'roms-dir' | 'single-dir' | 'xml';
@@ -476,7 +567,9 @@ export const BatoceraConnectSheet: React.FC<BatoceraConnectSheetProps> = ({
         );
       }
     } catch {
-      setErrorMessage('Erreur réseau lors du scan.');
+      setErrorMessage(
+        'Serveur proxy Node injoignable : le scan FTPES direct ne fonctionne pas sur GitHub Pages seul.'
+      );
     } finally {
       setTesting(false);
     }
@@ -511,7 +604,7 @@ export const BatoceraConnectSheet: React.FC<BatoceraConnectSheetProps> = ({
           mediaLinks: {...runningLinks},
         });
 
-        const res = await fetch('/api/batocera/sync-system', {
+        const res = await fetch(apiUrl('/api/batocera/sync-system'), {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
           signal: controller.signal,
@@ -672,6 +765,92 @@ export const BatoceraConnectSheet: React.FC<BatoceraConnectSheetProps> = ({
     }
   };
 
+  // --- Tab 4: Portable JSON Archive for GitHub / GitHub Pages ---
+  const handleDownloadArchiveJson = async () => {
+    setErrorMessage(null);
+    setStatusMessage(null);
+    setJsonBusy(true);
+    try {
+      const snapshot = await onBuildArchiveSnapshot();
+      const jsonString = JSON.stringify(snapshot);
+      const blob = new Blob([jsonString], {type: 'application/json;charset=utf-8'});
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'archive.json';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      const sizeMb = (blob.size / (1024 * 1024)).toFixed(2);
+      setStatusMessage(
+        `archive.json exporté (${snapshot.games.length} jeux, ${Object.keys(snapshot.dossiers).length} histoires, ${snapshot.comparisons.length} parallèles · ${sizeMb} Mo, sans mot de passe FTPES).`
+      );
+    } catch {
+      setErrorMessage('Impossible de générer le fichier archive.json.');
+    } finally {
+      setJsonBusy(false);
+    }
+  };
+
+  const handleImportJsonFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setErrorMessage(null);
+    setStatusMessage(null);
+    setJsonBusy(true);
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as ArchiveSnapshot;
+      if (!parsed || !Array.isArray(parsed.games)) {
+        setErrorMessage('Fichier JSON invalide : tableau « games » manquant.');
+        return;
+      }
+      await onImportArchiveSnapshot(parsed);
+      setStatusMessage(
+        `Archive JSON chargée : ${parsed.games.length} jeux, ${Object.keys(parsed.dossiers || {}).length} histoires et ${(parsed.comparisons || []).length} parallèles.`
+      );
+    } catch {
+      setErrorMessage('Impossible de lire ce fichier JSON.');
+    } finally {
+      setJsonBusy(false);
+    }
+  };
+
+  const handleLoadJsonFromUrl = async () => {
+    const target = jsonUrlInput.trim() || './data/archive.json';
+    setErrorMessage(null);
+    setStatusMessage(null);
+    setJsonBusy(true);
+    try {
+      const res = await fetch(target, {cache: 'no-cache'});
+      if (!res.ok) {
+        setErrorMessage(`Fichier introuvable (HTTP ${res.status}) : ${target}`);
+        return;
+      }
+      const parsed = (await res.json()) as ArchiveSnapshot;
+      if (!parsed || !Array.isArray(parsed.games)) {
+        setErrorMessage('Format JSON invalide à cette adresse.');
+        return;
+      }
+      if (parsed.games.length === 0) {
+        setStatusMessage(
+          `Le fichier ${target} est présent mais vide. Exportez votre base depuis la prévisualisation et remplacez public/data/archive.json sur GitHub.`
+        );
+        return;
+      }
+      await onImportArchiveSnapshot(parsed);
+      setStatusMessage(
+        `Archive chargée depuis ${target} : ${parsed.games.length} jeux, ${Object.keys(parsed.dossiers || {}).length} histoires et ${(parsed.comparisons || []).length} parallèles.`
+      );
+    } catch {
+      setErrorMessage(`Impossible de charger ${target}.`);
+    } finally {
+      setJsonBusy(false);
+    }
+  };
+
   return (
     <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-[#04070E]/80 backdrop-blur-sm">
       <div className="max-h-[92vh] w-full max-w-xl overflow-y-auto rounded-t-2xl sm:rounded-2xl border border-[#94A3C4]/15 bg-[#0E1628] shadow-2xl">
@@ -756,14 +935,14 @@ export const BatoceraConnectSheet: React.FC<BatoceraConnectSheetProps> = ({
             </div>
           )}
 
-          {/* Compact 3-Tab Switcher */}
-          <div className="grid grid-cols-3 gap-1 rounded-xl bg-[#070B14] p-1 border border-[#94A3C4]/12">
+          {/* Compact 4-Tab Switcher */}
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-1 rounded-xl bg-[#070B14] p-1 border border-[#94A3C4]/12">
             <button
               type="button"
               onClick={() => setTab('folder')}
-              className={`min-h-[40px] flex items-center justify-center gap-1.5 rounded-lg px-2 text-xs font-medium whitespace-nowrap ${
+              className={`min-h-[38px] flex items-center justify-center gap-1.5 rounded-lg px-2 text-xs font-medium whitespace-nowrap ${
                 tab === 'folder'
-                  ? 'bg-[#15213B] text-[#5EA2F8]'
+                  ? 'bg-[#15213B] text-[#38BDF8]'
                   : 'text-[#94A3C4] hover:text-[#EEF2FA]'
               }`}
             >
@@ -773,7 +952,7 @@ export const BatoceraConnectSheet: React.FC<BatoceraConnectSheetProps> = ({
             <button
               type="button"
               onClick={() => setTab('server')}
-              className={`min-h-[40px] flex items-center justify-center gap-1.5 rounded-lg px-2 text-xs font-medium whitespace-nowrap ${
+              className={`min-h-[38px] flex items-center justify-center gap-1.5 rounded-lg px-2 text-xs font-medium whitespace-nowrap ${
                 tab === 'server'
                   ? 'bg-[#15213B] text-[#5EA2F8]'
                   : 'text-[#94A3C4] hover:text-[#EEF2FA]'
@@ -785,14 +964,26 @@ export const BatoceraConnectSheet: React.FC<BatoceraConnectSheetProps> = ({
             <button
               type="button"
               onClick={() => setTab('xml')}
-              className={`min-h-[40px] flex items-center justify-center gap-1.5 rounded-lg px-2 text-xs font-medium whitespace-nowrap ${
+              className={`min-h-[38px] flex items-center justify-center gap-1.5 rounded-lg px-2 text-xs font-medium whitespace-nowrap ${
                 tab === 'xml'
-                  ? 'bg-[#15213B] text-[#5EA2F8]'
+                  ? 'bg-[#15213B] text-[#FBBF24]'
                   : 'text-[#94A3C4] hover:text-[#EEF2FA]'
               }`}
             >
               <FileCode2 className="h-3.5 w-3.5 shrink-0" />
-              <span>Fichiers XML</span>
+              <span>XML</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setTab('json')}
+              className={`min-h-[38px] flex items-center justify-center gap-1.5 rounded-lg px-2 text-xs font-medium whitespace-nowrap ${
+                tab === 'json'
+                  ? 'bg-[#15213B] text-[#34D399]'
+                  : 'text-[#94A3C4] hover:text-[#EEF2FA]'
+              }`}
+            >
+              <Database className="h-3.5 w-3.5 shrink-0" />
+              <span>JSON GitHub</span>
             </button>
           </div>
 
@@ -1066,6 +1257,85 @@ export const BatoceraConnectSheet: React.FC<BatoceraConnectSheetProps> = ({
 
           {tab === 'server' && (
             <div className="space-y-3">
+              {/* Configurable HTTPS Node Relay URL (for GitHub Pages -> Freebox Debian VM) */}
+              <div className="space-y-1.5 rounded-xl border border-[#38BDF8]/30 bg-[#070B14] p-3">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-[11px] font-semibold text-[#38BDF8]">
+                    Serveur relais Node HTTPS (Freebox VM)
+                  </label>
+                  <span
+                    className={`text-[10px] font-medium ${
+                      backendAvailable === true
+                        ? 'text-[#34D399]'
+                        : backendAvailable === false
+                          ? 'text-[#FBBF24]'
+                          : 'text-[#94A3C4]'
+                    }`}
+                  >
+                    {backendAvailable === true
+                      ? '● Connecté'
+                      : backendAvailable === false
+                        ? '○ Non connecté'
+                        : '…'}
+                  </span>
+                </div>
+                <div className="flex gap-2">
+                  <input
+                    type="url"
+                    value={relayInput}
+                    onChange={(e) => setRelayInput(e.target.value)}
+                    placeholder="https://mon-tunnel.trycloudflare.com (laisser vide en local)"
+                    className="min-h-[36px] flex-1 rounded-lg border border-[#94A3C4]/15 bg-[#0E1628] px-2.5 text-[11px] text-[#EEF2FA] placeholder:text-[#94A3C4]/45 focus:border-[#38BDF8] focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    disabled={relayTesting}
+                    onClick={() => void handleSaveAndTestRelay()}
+                    className="min-h-[36px] rounded-lg bg-[#38BDF8] px-3 text-xs font-semibold text-[#060B16] disabled:opacity-50 shrink-0"
+                  >
+                    {relayTesting ? 'Test…' : 'Connecter'}
+                  </button>
+                </div>
+                {relayFeedback ? (
+                  <p
+                    className={`text-[10px] leading-relaxed ${
+                      relayFeedback.ok ? 'text-[#34D399]' : 'text-[#FB7185]'
+                    }`}
+                  >
+                    {relayFeedback.text}
+                  </p>
+                ) : (
+                  <p className="text-[10px] leading-relaxed text-[#94A3C4]">
+                    Sur GitHub Pages, renseignez l’URL HTTPS de votre VM Debian (via Cloudflare
+                    Tunnel, Tailscale Funnel ou Caddy) pour activer FTPES, images, vidéos, audio et
+                    dossiers IA.
+                  </p>
+                )}
+              </div>
+
+              {backendAvailable === false && (
+                <div className="flex items-start gap-2.5 rounded-xl border border-[#FBBF24]/40 bg-[#FBBF24]/10 p-3 text-xs text-[#EEF2FA]">
+                  <AlertTriangle className="h-4 w-4 shrink-0 text-[#FBBF24] mt-0.5" />
+                  <div className="space-y-1.5">
+                    <p className="font-medium text-[#FBBF24]">
+                      Mode statique détecté (GitHub Pages)
+                    </p>
+                    <p className="text-[11px] leading-relaxed text-[#EEF2FA]/85">
+                      Sans relais Node HTTPS connecté ci-dessus, un navigateur ne peut pas ouvrir de
+                      connexion FTPES directe pour les jaquettes/vidéos.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => setTab('json')}
+                      className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#34D399] hover:underline"
+                    >
+                      <span>Ouvrir l’onglet JSON GitHub</span>
+                      <ArrowRight className="h-3 w-3" />
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {recentServers.length > 0 && (
                 <div className="flex flex-wrap gap-1.5">
                   {recentServers.map((u) => (
@@ -1424,6 +1694,90 @@ export const BatoceraConnectSheet: React.FC<BatoceraConnectSheetProps> = ({
                   className="hidden"
                 />
               </label>
+            </div>
+          )}
+
+          {tab === 'json' && (
+            <div className="space-y-3">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center">
+                <div className="rounded-xl border border-[#38BDF8]/25 bg-[#070B14] p-2.5">
+                  <div className="font-mono-tabular text-sm font-semibold text-[#38BDF8]">
+                    {currentGameCount}
+                  </div>
+                  <div className="text-[10px] text-[#94A3C4]">Jeux</div>
+                </div>
+                <div className="rounded-xl border border-[#FBBF24]/25 bg-[#070B14] p-2.5">
+                  <div className="font-mono-tabular text-sm font-semibold text-[#FBBF24]">
+                    {dossierCount}
+                  </div>
+                  <div className="text-[10px] text-[#94A3C4]">Histoires</div>
+                </div>
+                <div className="rounded-xl border border-[#A78BFA]/25 bg-[#070B14] p-2.5">
+                  <div className="font-mono-tabular text-sm font-semibold text-[#A78BFA]">
+                    {comparisonCount}
+                  </div>
+                  <div className="text-[10px] text-[#94A3C4]">Parallèles</div>
+                </div>
+                <div className="rounded-xl border border-[#FB7185]/25 bg-[#070B14] p-2.5">
+                  <div className="font-mono-tabular text-sm font-semibold text-[#FB7185]">
+                    {anecdoteCount}
+                  </div>
+                  <div className="text-[10px] text-[#94A3C4]">Anecdotes</div>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  disabled={jsonBusy}
+                  onClick={() => void handleDownloadArchiveJson()}
+                  className="min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl bg-[#34D399] px-3 text-xs font-semibold text-[#060B16] hover:bg-[#52DFAC] disabled:opacity-50"
+                >
+                  <Download className="h-4 w-4 shrink-0" />
+                  <span>Télécharger archive.json</span>
+                </button>
+
+                <label className="min-h-[44px] inline-flex cursor-pointer items-center justify-center gap-2 rounded-xl border border-[#34D399]/50 bg-[#070B14] px-3 text-xs font-medium text-[#EEF2FA] hover:border-[#34D399]">
+                  <Upload className="h-4 w-4 shrink-0 text-[#34D399]" />
+                  <span>Importer un JSON</span>
+                  <input
+                    type="file"
+                    accept=".json,application/json"
+                    onChange={handleImportJsonFile}
+                    className="hidden"
+                  />
+                </label>
+              </div>
+
+              <div className="space-y-1.5 rounded-xl border border-[#94A3C4]/15 bg-[#070B14] p-3">
+                <label className="block text-[11px] font-medium text-[#EEF2FA]">
+                  Charger depuis un fichier GitHub / Pages
+                </label>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={jsonUrlInput}
+                    onChange={(e) => setJsonUrlInput(e.target.value)}
+                    placeholder="./data/archive.json"
+                    className="min-h-[36px] flex-1 rounded-lg border border-[#94A3C4]/15 bg-[#0E1628] px-2.5 font-mono-tabular text-[11px] text-[#EEF2FA] focus:border-[#34D399] focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    disabled={jsonBusy}
+                    onClick={() => void handleLoadJsonFromUrl()}
+                    className="min-h-[36px] rounded-lg border border-[#34D399]/45 bg-[#34D399]/15 px-3 text-xs font-medium text-[#34D399] disabled:opacity-50"
+                  >
+                    Charger
+                  </button>
+                </div>
+                <p className="text-[10px] leading-relaxed text-[#94A3C4]">
+                  Placez le fichier téléchargé dans{' '}
+                  <span className="font-mono-tabular text-[#EEF2FA]">public/data/archive.json</span>{' '}
+                  sur GitHub puis poussez : GitHub Pages rechargera automatiquement vos jeux,
+                  histoires et parallèles. Aucun mot de passe FTPES n’est jamais inclus dans
+                  l’export.
+                </p>
+              </div>
             </div>
           )}
 
