@@ -5,6 +5,7 @@ import {
   Grid2x2,
   Grid3x3,
   Heart,
+  Layers,
   LayoutGrid,
   List,
   RotateCcw,
@@ -12,6 +13,11 @@ import {
   SlidersHorizontal,
   X,
 } from 'lucide-react';
+import {
+  classifySystem,
+  SYSTEM_GENERATIONS,
+  type SystemGenerationId,
+} from '../lib/catalogCleanup';
 import type {GameRecord} from '../types';
 import {GameArtwork} from './GameArtwork';
 
@@ -20,17 +26,44 @@ interface VideoLibraryViewProps {
   onSelectGame: (game: GameRecord) => void;
 }
 
-type SortKey = 'year-asc' | 'year-desc' | 'rating' | 'name' | 'system';
+type SortKey = 'name' | 'year-asc' | 'year-desc' | 'rating' | 'system';
 type ViewMode = 'large' | 'grid' | 'wall' | 'list';
 
 const BATCH_SIZE = 60;
+const ALPHABET_KEYS = ['#', ...'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('')];
+
+function getStartingLetterKey(title: string): string {
+  const clean = (title || '')
+    .trim()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toUpperCase();
+  const first = clean.charAt(0);
+  if (first >= 'A' && first <= 'Z') return first;
+  return '#';
+}
+
+const GENERATION_CHIP_COLORS: Record<SystemGenerationId, string> = {
+  all: 'border-[#5EA2F8] bg-[#5EA2F8] text-[#060B16]',
+  gen1_2: 'border-[#F59E0B] bg-[#F59E0B]/20 text-[#FBBF24]',
+  gen3: 'border-[#EF4444] bg-[#EF4444]/20 text-[#FB7185]',
+  gen4: 'border-[#8B5CF6] bg-[#8B5CF6]/20 text-[#C4B5FD]',
+  gen5: 'border-[#3B82F6] bg-[#3B82F6]/20 text-[#93C5FD]',
+  gen6: 'border-[#06B6D4] bg-[#06B6D4]/20 text-[#67E8F9]',
+  gen7_plus: 'border-[#EC4899] bg-[#EC4899]/20 text-[#F9A8D4]',
+  handheld: 'border-[#A78BFA] bg-[#A78BFA]/20 text-[#DDD6FE]',
+  arcade: 'border-[#F97316] bg-[#F97316]/20 text-[#FDBA74]',
+  pc_micro: 'border-[#10B981] bg-[#10B981]/20 text-[#6EE7B7]',
+};
 
 export const VideoLibraryView: React.FC<VideoLibraryViewProps> = ({
   games,
   onSelectGame,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
+  const [selectedGeneration, setSelectedGeneration] = useState<SystemGenerationId>('all');
   const [selectedSystem, setSelectedSystem] = useState<string>('all');
+  const [selectedLetter, setSelectedLetter] = useState<string>('all');
   const [selectedYearFilter, setSelectedYearFilter] = useState<string>('all');
   const [selectedGenre, setSelectedGenre] = useState<string>('all');
   const [selectedDeveloper, setSelectedDeveloper] = useState<string>('all');
@@ -42,15 +75,68 @@ export const VideoLibraryView: React.FC<VideoLibraryViewProps> = ({
   const [filterDrawerOpen, setFilterDrawerOpen] = useState(false);
   const [visibleLimit, setVisibleLimit] = useState<number>(BATCH_SIZE);
 
-  const systems = useMemo(() => {
-    const map = new Map<string, {code: string; name: string; count: number}>();
-    for (const g of games) {
-      const existing = map.get(g.system);
-      if (existing) existing.count += 1;
-      else map.set(g.system, {code: g.system, name: g.systemName, count: 1});
-    }
-    return Array.from(map.values()).sort((a, b) => b.count - a.count);
+  // Enrich each game once with canonical grouped system + generation + starting letter
+  const enrichedGames = useMemo(() => {
+    return games.map((g) => {
+      const sysInfo = classifySystem(g.system, g.systemName);
+      return {
+        game: g,
+        groupId: sysInfo.groupId,
+        groupName: sysInfo.groupName,
+        generation: sysInfo.generation,
+        letter: getStartingLetterKey(g.name),
+      };
+    });
   }, [games]);
+
+  // All canonical grouped systems sorted ALPHABETICALLY
+  const allGroupedSystems = useMemo(() => {
+    const map = new Map<
+      string,
+      {code: string; name: string; generation: SystemGenerationId; count: number}
+    >();
+    for (const item of enrichedGames) {
+      const existing = map.get(item.groupId);
+      if (existing) existing.count += 1;
+      else {
+        map.set(item.groupId, {
+          code: item.groupId,
+          name: item.groupName,
+          generation: item.generation,
+          count: 1,
+        });
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => a.name.localeCompare(b.name, 'fr'));
+  }, [enrichedGames]);
+
+  // Available console generations in current library (ordered chronologically/thematically)
+  const availableGenerations = useMemo(() => {
+    const counts = new Map<SystemGenerationId, number>();
+    for (const item of enrichedGames) {
+      counts.set(item.generation, (counts.get(item.generation) || 0) + 1);
+    }
+    return SYSTEM_GENERATIONS.filter((gen) => (counts.get(gen.id) || 0) > 0).map((gen) => ({
+      ...gen,
+      count: counts.get(gen.id) || 0,
+    }));
+  }, [enrichedGames]);
+
+  // Systems visible in horizontal bar (filtered by selectedGeneration, still alphabetical)
+  const visibleSystems = useMemo(() => {
+    if (selectedGeneration === 'all') return allGroupedSystems;
+    return allGroupedSystems.filter((s) => s.generation === selectedGeneration);
+  }, [allGroupedSystems, selectedGeneration]);
+
+  // Reset selectedSystem if user switches to a generation that does not contain it
+  useEffect(() => {
+    if (
+      selectedSystem !== 'all' &&
+      !visibleSystems.some((s) => s.code === selectedSystem)
+    ) {
+      setSelectedSystem('all');
+    }
+  }, [selectedSystem, visibleSystems]);
 
   const {decades, years} = useMemo(() => {
     const yearCounts = new Map<number, number>();
@@ -86,10 +172,13 @@ export const VideoLibraryView: React.FC<VideoLibraryViewProps> = ({
     return Array.from(counts.entries()).sort((a, b) => b[1] - a[1]).slice(0, 80);
   }, [games]);
 
-  const filteredGames = useMemo(() => {
+  // Base filtered games BEFORE starting-letter filter (so alphabet bar highlights active letters)
+  const baseFilteredItems = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    const list = games.filter((g) => {
-      if (selectedSystem !== 'all' && g.system !== selectedSystem) return false;
+    return enrichedGames.filter((item) => {
+      const g = item.game;
+      if (selectedGeneration !== 'all' && item.generation !== selectedGeneration) return false;
+      if (selectedSystem !== 'all' && item.groupId !== selectedSystem) return false;
       if (selectedYearFilter !== 'all') {
         if (selectedYearFilter.startsWith('dec:')) {
           const dec = Number(selectedYearFilter.slice(4));
@@ -108,26 +197,17 @@ export const VideoLibraryView: React.FC<VideoLibraryViewProps> = ({
       if (!q) return true;
       return (
         g.name.toLowerCase().includes(q) ||
+        item.groupName.toLowerCase().includes(q) ||
         g.systemName.toLowerCase().includes(q) ||
         (g.developer || '').toLowerCase().includes(q) ||
         (g.genre || '').toLowerCase().includes(q) ||
         String(g.releaseYear || '').includes(q)
       );
     });
-
-    return [...list].sort((a, b) => {
-      if (sortBy === 'year-asc') return (a.releaseYear ?? 9999) - (b.releaseYear ?? 9999);
-      if (sortBy === 'year-desc') return (b.releaseYear ?? 0) - (a.releaseYear ?? 0);
-      if (sortBy === 'rating') return (b.rating ?? 0) - (a.rating ?? 0);
-      if (sortBy === 'system') {
-        const cmp = a.systemName.localeCompare(b.systemName, 'fr');
-        return cmp !== 0 ? cmp : a.name.localeCompare(b.name, 'fr');
-      }
-      return a.name.localeCompare(b.name, 'fr');
-    });
   }, [
-    games,
+    enrichedGames,
     searchQuery,
+    selectedGeneration,
     selectedSystem,
     selectedYearFilter,
     selectedGenre,
@@ -135,14 +215,52 @@ export const VideoLibraryView: React.FC<VideoLibraryViewProps> = ({
     onlyFavorites,
     onlyWithVideo,
     onlyWithManual,
-    sortBy,
   ]);
+
+  const letterCounts = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const item of baseFilteredItems) {
+      counts[item.letter] = (counts[item.letter] || 0) + 1;
+    }
+    return counts;
+  }, [baseFilteredItems]);
+
+  const filteredGames = useMemo(() => {
+    const list =
+      selectedLetter === 'all'
+        ? baseFilteredItems
+        : baseFilteredItems.filter((item) => item.letter === selectedLetter);
+
+    return [...list]
+      .sort((a, b) => {
+        if (sortBy === 'year-asc') {
+          return (a.game.releaseYear ?? 9999) - (b.game.releaseYear ?? 9999);
+        }
+        if (sortBy === 'year-desc') {
+          return (b.game.releaseYear ?? 0) - (a.game.releaseYear ?? 0);
+        }
+        if (sortBy === 'rating') {
+          return (b.game.rating ?? 0) - (a.game.rating ?? 0);
+        }
+        if (sortBy === 'system') {
+          const cmp = a.groupName.localeCompare(b.groupName, 'fr');
+          return cmp !== 0 ? cmp : a.game.name.localeCompare(b.game.name, 'fr');
+        }
+        return a.game.name.localeCompare(b.game.name, 'fr');
+      })
+      .map((item) => ({
+        ...item.game,
+        displaySystemName: item.groupName,
+      }));
+  }, [baseFilteredItems, selectedLetter, sortBy]);
 
   useEffect(() => {
     setVisibleLimit(BATCH_SIZE);
   }, [
     searchQuery,
+    selectedGeneration,
     selectedSystem,
+    selectedLetter,
     selectedYearFilter,
     selectedGenre,
     selectedDeveloper,
@@ -153,6 +271,7 @@ export const VideoLibraryView: React.FC<VideoLibraryViewProps> = ({
   ]);
 
   const activeAdvancedFilterCount =
+    (selectedGeneration !== 'all' ? 1 : 0) +
     (selectedYearFilter !== 'all' ? 1 : 0) +
     (selectedGenre !== 'all' ? 1 : 0) +
     (selectedDeveloper !== 'all' ? 1 : 0) +
@@ -167,7 +286,9 @@ export const VideoLibraryView: React.FC<VideoLibraryViewProps> = ({
 
   const resetAllFilters = () => {
     setSearchQuery('');
+    setSelectedGeneration('all');
     setSelectedSystem('all');
+    setSelectedLetter('all');
     setSelectedYearFilter('all');
     setSelectedGenre('all');
     setSelectedDeveloper('all');
@@ -178,15 +299,15 @@ export const VideoLibraryView: React.FC<VideoLibraryViewProps> = ({
 
   return (
     <div className="space-y-3 pb-6">
-      {/* Compact Vidéothèque Header */}
-      <section className="rounded-xl border border-[#94A3C4]/15 bg-[#0E1628] p-3 space-y-2.5">
+      {/* Compact Vidéothèque Header with Generation, Alphabetical Systems, and A-Z Jump */}
+      <section className="rounded-xl border border-[#5EA2F8]/25 bg-[#0E1628] p-3 space-y-2.5">
         <div className="flex items-center justify-between gap-2">
           <div className="min-w-0">
             <h1 className="font-editorial text-xl font-medium text-[#EEF2FA] truncate">
               Vidéothèque
             </h1>
-            <p className="font-mono-tabular text-[11px] text-[#94A3C4]">
-              {filteredGames.length}/{games.length} jeux · {systems.length} syst.
+            <p className="font-mono-tabular text-[11px] text-[#5EA2F8]">
+              {filteredGames.length}/{games.length} jeux · {allGroupedSystems.length} syst. (A→Z)
             </p>
           </div>
 
@@ -202,7 +323,7 @@ export const VideoLibraryView: React.FC<VideoLibraryViewProps> = ({
               title="Grandes jaquettes"
               className={`min-h-[36px] min-w-[36px] inline-flex items-center justify-center rounded-md px-2 text-xs ${
                 viewMode === 'large'
-                  ? 'bg-[#15213B] text-[#5EA2F8]'
+                  ? 'bg-[#5EA2F8]/20 text-[#5EA2F8]'
                   : 'text-[#94A3C4] hover:text-[#EEF2FA]'
               }`}
             >
@@ -214,7 +335,7 @@ export const VideoLibraryView: React.FC<VideoLibraryViewProps> = ({
               title="Jaquettes et titres"
               className={`min-h-[36px] min-w-[36px] inline-flex items-center justify-center rounded-md px-2 text-xs ${
                 viewMode === 'grid'
-                  ? 'bg-[#15213B] text-[#5EA2F8]'
+                  ? 'bg-[#5EA2F8]/20 text-[#5EA2F8]'
                   : 'text-[#94A3C4] hover:text-[#EEF2FA]'
               }`}
             >
@@ -226,7 +347,7 @@ export const VideoLibraryView: React.FC<VideoLibraryViewProps> = ({
               title="Mur de vignettes"
               className={`min-h-[36px] min-w-[36px] inline-flex items-center justify-center rounded-md px-2 text-xs ${
                 viewMode === 'wall'
-                  ? 'bg-[#15213B] text-[#5EA2F8]'
+                  ? 'bg-[#5EA2F8]/20 text-[#5EA2F8]'
                   : 'text-[#94A3C4] hover:text-[#EEF2FA]'
               }`}
             >
@@ -238,7 +359,7 @@ export const VideoLibraryView: React.FC<VideoLibraryViewProps> = ({
               title="Liste détaillée"
               className={`min-h-[36px] min-w-[36px] inline-flex items-center justify-center rounded-md px-2 text-xs ${
                 viewMode === 'list'
-                  ? 'bg-[#15213B] text-[#5EA2F8]'
+                  ? 'bg-[#5EA2F8]/20 text-[#5EA2F8]'
                   : 'text-[#94A3C4] hover:text-[#EEF2FA]'
               }`}
             >
@@ -250,7 +371,7 @@ export const VideoLibraryView: React.FC<VideoLibraryViewProps> = ({
         {/* Search + Filter Drawer Toggle */}
         <div className="flex items-center gap-2">
           <div className="relative flex-1">
-            <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#94A3C4]" />
+            <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#5EA2F8]" />
             <input
               type="search"
               value={searchQuery}
@@ -265,51 +386,128 @@ export const VideoLibraryView: React.FC<VideoLibraryViewProps> = ({
             onClick={() => setFilterDrawerOpen(true)}
             className={`min-h-[40px] inline-flex items-center gap-1.5 rounded-lg border px-3 text-xs font-medium shrink-0 ${
               activeAdvancedFilterCount > 0
-                ? 'border-[#5EA2F8] bg-[#5EA2F8]/15 text-[#5EA2F8]'
-                : 'border-[#94A3C4]/15 bg-[#070B14] text-[#EEF2FA]'
+                ? 'border-[#A78BFA] bg-[#A78BFA]/20 text-[#DDD6FE]'
+                : 'border-[#5EA2F8]/35 bg-[#15213B] text-[#EEF2FA] hover:border-[#5EA2F8]'
             }`}
           >
-            <SlidersHorizontal className="h-3.5 w-3.5" />
+            <SlidersHorizontal className="h-3.5 w-3.5 text-[#A78BFA]" />
             <span>
               Filtres{activeAdvancedFilterCount > 0 ? ` (${activeAdvancedFilterCount})` : ''}
             </span>
           </button>
         </div>
 
-        {/* Horizontal System Tabs */}
+        {/* Console Generation Filter Strip */}
+        {availableGenerations.length > 1 && (
+          <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+            <span className="inline-flex items-center gap-1 text-[10px] uppercase tracking-wider text-[#94A3C4] shrink-0 pr-0.5">
+              <Layers className="h-3 w-3 text-[#FBBF24]" />
+            </span>
+            <button
+              type="button"
+              onClick={() => setSelectedGeneration('all')}
+              className={`min-h-[30px] rounded-lg border px-2.5 text-[11px] font-medium whitespace-nowrap shrink-0 transition-colors ${
+                selectedGeneration === 'all'
+                  ? GENERATION_CHIP_COLORS.all
+                  : 'border-[#94A3C4]/15 bg-[#070B14] text-[#94A3C4] hover:text-[#EEF2FA]'
+              }`}
+            >
+              Toutes gén.
+            </button>
+            {availableGenerations.map((gen) => {
+              const active = selectedGeneration === gen.id;
+              return (
+                <button
+                  key={gen.id}
+                  type="button"
+                  onClick={() => setSelectedGeneration(active ? 'all' : gen.id)}
+                  className={`min-h-[30px] rounded-lg border px-2.5 text-[11px] font-medium whitespace-nowrap shrink-0 transition-colors ${
+                    active
+                      ? GENERATION_CHIP_COLORS[gen.id]
+                      : 'border-[#94A3C4]/15 bg-[#070B14] text-[#94A3C4] hover:text-[#EEF2FA]'
+                  }`}
+                >
+                  {gen.shortLabel} ({gen.count})
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        {/* Horizontal System Tabs (Alphabetically Sorted + Grouped: Arcade, PC, merged consoles) */}
         <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
           <button
             type="button"
             onClick={() => setSelectedSystem('all')}
-            className={`min-h-[34px] rounded-lg px-3 text-xs font-medium whitespace-nowrap shrink-0 ${
+            className={`min-h-[34px] rounded-lg px-3 text-xs font-semibold whitespace-nowrap shrink-0 transition-colors ${
               selectedSystem === 'all'
-                ? 'bg-[#5EA2F8] text-[#060B16]'
+                ? 'bg-[#34D399] text-[#051B14]'
+                : 'border border-[#94A3C4]/15 bg-[#070B14] text-[#94A3C4] hover:text-[#EEF2FA]'
+            }`}
+          >
+            Tous syst. ({visibleSystems.reduce((sum, s) => sum + s.count, 0)})
+          </button>
+          {visibleSystems.map((sys) => {
+            const active = selectedSystem === sys.code;
+            return (
+              <button
+                key={sys.code}
+                type="button"
+                onClick={() => setSelectedSystem(active ? 'all' : sys.code)}
+                className={`min-h-[34px] rounded-lg px-3 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+                  active
+                    ? 'bg-[#5EA2F8] text-[#060B16] font-semibold'
+                    : 'border border-[#94A3C4]/12 bg-[#070B14] text-[#94A3C4] hover:border-[#5EA2F8]/40 hover:text-[#EEF2FA]'
+                }`}
+              >
+                {sys.name} ({sys.count})
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Quick Alphabetical Jump Rail (Tout · # · A-Z) */}
+        <div className="flex items-center gap-1 overflow-x-auto no-scrollbar pt-0.5 border-t border-[#94A3C4]/10">
+          <button
+            type="button"
+            onClick={() => setSelectedLetter('all')}
+            className={`min-h-[28px] rounded-md px-2 text-[11px] font-semibold shrink-0 transition-colors ${
+              selectedLetter === 'all'
+                ? 'bg-[#FBBF24] text-[#1A1202]'
                 : 'bg-[#070B14] text-[#94A3C4] hover:text-[#EEF2FA]'
             }`}
           >
-            Tous ({games.length})
+            A–Z
           </button>
-          {systems.map((sys) => (
-            <button
-              key={sys.code}
-              type="button"
-              onClick={() => setSelectedSystem(sys.code)}
-              className={`min-h-[34px] rounded-lg px-3 text-xs font-medium whitespace-nowrap shrink-0 ${
-                selectedSystem === sys.code
-                  ? 'bg-[#5EA2F8] text-[#060B16]'
-                  : 'bg-[#070B14] text-[#94A3C4] hover:text-[#EEF2FA]'
-              }`}
-            >
-              {sys.name} ({sys.count})
-            </button>
-          ))}
+          {ALPHABET_KEYS.map((letter) => {
+            const count = letterCounts[letter] || 0;
+            const active = selectedLetter === letter;
+            return (
+              <button
+                key={letter}
+                type="button"
+                disabled={count === 0 && !active}
+                onClick={() => setSelectedLetter(active ? 'all' : letter)}
+                title={count > 0 ? `${letter} (${count} jeux)` : `${letter} (0)`}
+                className={`min-h-[28px] min-w-[26px] rounded-md px-1 font-mono-tabular text-[11px] font-semibold shrink-0 transition-colors ${
+                  active
+                    ? 'bg-[#5EA2F8] text-[#060B16]'
+                    : count > 0
+                      ? 'bg-[#070B14] text-[#EEF2FA] hover:bg-[#15213B] hover:text-[#5EA2F8]'
+                      : 'bg-[#070B14]/50 text-[#94A3C4]/25 cursor-default'
+                }`}
+              >
+                {letter}
+              </button>
+            );
+          })}
         </div>
       </section>
 
       {/* Filter Drawer (Slide-Up on mobile, Modal on desktop) */}
       {filterDrawerOpen && (
         <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-[#04070E]/80 backdrop-blur-sm">
-          <div className="max-h-[85vh] w-full max-w-md overflow-y-auto rounded-t-2xl sm:rounded-2xl border border-[#94A3C4]/15 bg-[#0E1628] p-4 space-y-3.5">
+          <div className="max-h-[85vh] w-full max-w-md overflow-y-auto rounded-t-2xl sm:rounded-2xl border border-[#5EA2F8]/25 bg-[#0E1628] p-4 space-y-3.5">
             <div className="flex items-center justify-between border-b border-[#94A3C4]/15 pb-2.5">
               <h2 className="font-editorial text-lg font-medium text-[#EEF2FA]">
                 Filtres & Tri
@@ -325,20 +523,38 @@ export const VideoLibraryView: React.FC<VideoLibraryViewProps> = ({
             </div>
 
             <div className="space-y-2.5 text-xs">
-              <div>
-                <label className="block text-[11px] text-[#94A3C4] mb-1">Système</label>
-                <select
-                  value={selectedSystem}
-                  onChange={(e) => setSelectedSystem(e.target.value)}
-                  className="min-h-[40px] w-full rounded-lg border border-[#94A3C4]/15 bg-[#070B14] px-3 text-xs text-[#EEF2FA] focus:border-[#5EA2F8] focus:outline-none"
-                >
-                  <option value="all">Tous les systèmes ({games.length})</option>
-                  {systems.map((sys) => (
-                    <option key={sys.code} value={sys.code}>
-                      {sys.name} ({sys.count})
-                    </option>
-                  ))}
-                </select>
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block text-[11px] text-[#94A3C4] mb-1">Génération</label>
+                  <select
+                    value={selectedGeneration}
+                    onChange={(e) => setSelectedGeneration(e.target.value as SystemGenerationId)}
+                    className="min-h-[40px] w-full rounded-lg border border-[#94A3C4]/15 bg-[#070B14] px-2.5 text-xs text-[#EEF2FA] focus:border-[#5EA2F8] focus:outline-none"
+                  >
+                    <option value="all">Toutes générations</option>
+                    {availableGenerations.map((gen) => (
+                      <option key={gen.id} value={gen.id}>
+                        {gen.label} ({gen.count})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] text-[#94A3C4] mb-1">Système (A→Z)</label>
+                  <select
+                    value={selectedSystem}
+                    onChange={(e) => setSelectedSystem(e.target.value)}
+                    className="min-h-[40px] w-full rounded-lg border border-[#94A3C4]/15 bg-[#070B14] px-2.5 text-xs text-[#EEF2FA] focus:border-[#5EA2F8] focus:outline-none"
+                  >
+                    <option value="all">Tous ({visibleSystems.length})</option>
+                    {visibleSystems.map((sys) => (
+                      <option key={sys.code} value={sys.code}>
+                        {sys.name} ({sys.count})
+                      </option>
+                    ))}
+                  </select>
+                </div>
               </div>
 
               <div>
@@ -416,7 +632,7 @@ export const VideoLibraryView: React.FC<VideoLibraryViewProps> = ({
                   <option value="name">Alphabétique (A → Z)</option>
                   <option value="year-asc">Chronologique (ancien → récent)</option>
                   <option value="year-desc">Chronologique (récent → ancien)</option>
-                  <option value="system">Par système</option>
+                  <option value="system">Par système (A → Z)</option>
                   <option value="rating">Mieux notés</option>
                 </select>
               </div>
@@ -427,7 +643,7 @@ export const VideoLibraryView: React.FC<VideoLibraryViewProps> = ({
                   onClick={() => setOnlyFavorites((v) => !v)}
                   className={`min-h-[40px] flex items-center justify-center gap-1 rounded-lg border text-xs ${
                     onlyFavorites
-                      ? 'border-[#E07A5F] bg-[#E07A5F]/15 text-[#EEF2FA]'
+                      ? 'border-[#FB7185] bg-[#FB7185]/20 text-[#FDA4AF]'
                       : 'border-[#94A3C4]/15 bg-[#070B14] text-[#94A3C4]'
                   }`}
                 >
@@ -439,7 +655,7 @@ export const VideoLibraryView: React.FC<VideoLibraryViewProps> = ({
                   onClick={() => setOnlyWithVideo((v) => !v)}
                   className={`min-h-[40px] flex items-center justify-center gap-1 rounded-lg border text-xs ${
                     onlyWithVideo
-                      ? 'border-[#5EA2F8] bg-[#5EA2F8]/15 text-[#5EA2F8]'
+                      ? 'border-[#34D399] bg-[#34D399]/20 text-[#6EE7B7]'
                       : 'border-[#94A3C4]/15 bg-[#070B14] text-[#94A3C4]'
                   }`}
                 >
@@ -451,7 +667,7 @@ export const VideoLibraryView: React.FC<VideoLibraryViewProps> = ({
                   onClick={() => setOnlyWithManual((v) => !v)}
                   className={`min-h-[40px] flex items-center justify-center gap-1 rounded-lg border text-xs ${
                     onlyWithManual
-                      ? 'border-[#5EA2F8] bg-[#5EA2F8]/15 text-[#5EA2F8]'
+                      ? 'border-[#FBBF24] bg-[#FBBF24]/20 text-[#FDE68A]'
                       : 'border-[#94A3C4]/15 bg-[#070B14] text-[#94A3C4]'
                   }`}
                 >
@@ -465,7 +681,7 @@ export const VideoLibraryView: React.FC<VideoLibraryViewProps> = ({
               <button
                 type="button"
                 onClick={resetAllFilters}
-                className="min-h-[42px] inline-flex items-center gap-1.5 rounded-xl border border-[#94A3C4]/15 px-3 text-xs text-[#94A3C4]"
+                className="min-h-[42px] inline-flex items-center gap-1.5 rounded-xl border border-[#94A3C4]/15 px-3 text-xs text-[#94A3C4] hover:text-[#EEF2FA]"
               >
                 <RotateCcw className="h-3.5 w-3.5" />
                 <span>Réinitialiser</span>
@@ -473,7 +689,7 @@ export const VideoLibraryView: React.FC<VideoLibraryViewProps> = ({
               <button
                 type="button"
                 onClick={() => setFilterDrawerOpen(false)}
-                className="min-h-[42px] flex-1 rounded-xl bg-[#5EA2F8] text-xs font-semibold text-[#060B16]"
+                className="min-h-[42px] flex-1 rounded-xl bg-gradient-to-r from-[#5EA2F8] to-[#34D399] text-xs font-semibold text-[#060B16]"
               >
                 Voir {filteredGames.length} jeu(x)
               </button>
@@ -503,14 +719,16 @@ export const VideoLibraryView: React.FC<VideoLibraryViewProps> = ({
                   key={game.id}
                   type="button"
                   onClick={() => onSelectGame(game)}
-                  className="group flex flex-col overflow-hidden rounded-xl border border-[#94A3C4]/15 bg-[#0E1628] text-left hover:border-[#5EA2F8]/50"
+                  className="group flex flex-col overflow-hidden rounded-xl border border-[#94A3C4]/15 bg-[#0E1628] text-left hover:border-[#5EA2F8]/60"
                 >
                   <GameArtwork game={game} aspect="landscape" className="w-full" />
                   <div className="p-3 space-y-1">
-                    <div className="flex items-center justify-between text-[11px] text-[#5EA2F8]">
-                      <span className="truncate">{game.systemName}</span>
+                    <div className="flex items-center justify-between text-[11px] text-[#34D399]">
+                      <span className="truncate">{game.displaySystemName}</span>
                       {game.releaseYear && (
-                        <span className="font-mono-tabular shrink-0">{game.releaseYear}</span>
+                        <span className="font-mono-tabular text-[#FBBF24] shrink-0">
+                          {game.releaseYear}
+                        </span>
                       )}
                     </div>
                     <h3 className="font-editorial text-base font-medium text-[#EEF2FA] group-hover:text-[#5EA2F8] line-clamp-1">
@@ -530,7 +748,7 @@ export const VideoLibraryView: React.FC<VideoLibraryViewProps> = ({
                   key={game.id}
                   type="button"
                   onClick={() => onSelectGame(game)}
-                  className="group flex flex-col overflow-hidden rounded-xl border border-[#94A3C4]/15 bg-[#0E1628] text-left hover:border-[#5EA2F8]/50"
+                  className="group flex flex-col overflow-hidden rounded-xl border border-[#94A3C4]/15 bg-[#0E1628] text-left hover:border-[#5EA2F8]/60"
                 >
                   <GameArtwork game={game} aspect="portrait" className="w-full" />
                   <div className="p-2.5">
@@ -538,9 +756,11 @@ export const VideoLibraryView: React.FC<VideoLibraryViewProps> = ({
                       {game.name}
                     </h3>
                     <div className="mt-1 flex items-center gap-1 text-[11px] text-[#94A3C4] truncate">
-                      <span className="truncate">{game.systemName}</span>
+                      <span className="truncate text-[#34D399]">{game.displaySystemName}</span>
                       {game.releaseYear && (
-                        <span className="font-mono-tabular shrink-0">· {game.releaseYear}</span>
+                        <span className="font-mono-tabular text-[#FBBF24] shrink-0">
+                          · {game.releaseYear}
+                        </span>
                       )}
                     </div>
                   </div>
@@ -563,8 +783,8 @@ export const VideoLibraryView: React.FC<VideoLibraryViewProps> = ({
                     <div className="text-[11px] font-medium text-[#EEF2FA] line-clamp-1">
                       {game.name}
                     </div>
-                    <div className="text-[9px] text-[#94A3C4] truncate">
-                      {game.systemName}
+                    <div className="text-[9px] text-[#34D399] truncate">
+                      {game.displaySystemName}
                     </div>
                   </div>
                 </button>
@@ -590,18 +810,22 @@ export const VideoLibraryView: React.FC<VideoLibraryViewProps> = ({
                         {game.name}
                       </h3>
                       {game.favorite && (
-                        <Heart className="h-3 w-3 shrink-0 fill-[#E07A5F] text-[#E07A5F]" />
+                        <Heart className="h-3 w-3 shrink-0 fill-[#FB7185] text-[#FB7185]" />
                       )}
                     </div>
                     <div className="text-[11px] text-[#94A3C4] truncate">
-                      <span className="text-[#5EA2F8]">{game.systemName}</span>
-                      {game.releaseYear ? ` · ${game.releaseYear}` : ''}
+                      <span className="text-[#34D399]">{game.displaySystemName}</span>
+                      {game.releaseYear ? (
+                        <span className="text-[#FBBF24]"> · {game.releaseYear}</span>
+                      ) : (
+                        ''
+                      )}
                       {game.developer ? ` · ${game.developer}` : ''}
                     </div>
                   </div>
                   <div className="flex items-center gap-2 shrink-0 text-[11px] text-[#94A3C4]">
-                    {game.video && <Film className="h-3.5 w-3.5 text-[#5EA2F8]" />}
-                    {game.manual && <BookOpen className="h-3.5 w-3.5 text-[#5EA2F8]" />}
+                    {game.video && <Film className="h-3.5 w-3.5 text-[#34D399]" />}
+                    {game.manual && <BookOpen className="h-3.5 w-3.5 text-[#FBBF24]" />}
                   </div>
                 </button>
               ))}
@@ -613,7 +837,7 @@ export const VideoLibraryView: React.FC<VideoLibraryViewProps> = ({
               <button
                 type="button"
                 onClick={() => setVisibleLimit((n) => n + BATCH_SIZE)}
-                className="min-h-[42px] rounded-xl border border-[#5EA2F8]/45 bg-[#0E1628] px-5 text-xs font-semibold text-[#5EA2F8] hover:bg-[#15213B]"
+                className="min-h-[42px] rounded-xl border border-[#5EA2F8]/55 bg-[#15213B] px-5 text-xs font-semibold text-[#5EA2F8] hover:bg-[#5EA2F8] hover:text-[#060B16] transition-colors"
               >
                 Afficher {Math.min(BATCH_SIZE, filteredGames.length - visibleLimit)} de plus (reste{' '}
                 {filteredGames.length - visibleLimit})

@@ -26,6 +26,7 @@ import type {
   QuizQuestion,
   QuizStats,
 } from './src/types.ts';
+import {cleanAndDeduplicateGames, shouldExcludeGameEntry} from './src/lib/catalogCleanup.ts';
 
 const execFileAsync = promisify(execFile);
 const __filename = fileURLToPath(import.meta.url);
@@ -435,11 +436,14 @@ function parseGamelistXml(
   if (!rawGames) return [];
   const list = Array.isArray(rawGames) ? rawGames : [rawGames];
 
-  return list
+  const parsedGames = list
     .filter((g) => g && (g.name || g.path))
     .map((g, idx) => {
       const name = String(g.name || path.basename(String(g.path || `Jeu ${idx + 1}`)));
       const romPath = String(g.path || `./${name}`);
+      if (shouldExcludeGameEntry(romPath, name)) {
+        return null;
+      }
       const releaseDate = g.releasedate ? String(g.releasedate) : undefined;
       const ratingRaw = g.rating !== undefined ? Number(g.rating) : undefined;
       const rating =
@@ -489,7 +493,10 @@ function parseGamelistXml(
         manual: makeMediaRef(g.manual ? String(g.manual) : undefined),
         source: systemDirUrl ? 'batocera' : 'xml',
       } satisfies GameRecord;
-    });
+    })
+    .filter((g): g is NonNullable<typeof g> => g !== null);
+
+  return cleanAndDeduplicateGames(parsedGames);
 }
 
 const COMMON_BATOCERA_SYSTEMS = [
@@ -840,6 +847,9 @@ async function createServer() {
   // Server-side archive state persistence (bridges iframe <-> standalone tab <-> PWA reloads)
   app.get('/api/library/state', async (_req, res) => {
     const state = await readArchiveState();
+    if (state && Array.isArray(state.games)) {
+      state.games = cleanAndDeduplicateGames(state.games);
+    }
     return res.json({state});
   });
 
@@ -850,7 +860,7 @@ async function createServer() {
         return res.status(400).json({error: 'games et connectionConfig requis.'});
       }
       const nextState: PersistedArchiveState = {
-        games,
+        games: cleanAndDeduplicateGames(games),
         connectionConfig,
         quizStats,
         updatedAt: new Date().toISOString(),
@@ -2454,7 +2464,135 @@ Utilise exclusivement les gameId et gameName exacts de la liste fournie.`;
     }
   });
 
-  // Unified RetroTunes Search: queries chiptune.app (380k+ tracks) FIRST, plus Internet Archive OSTs
+  // Zophar's Domain Music Systems + Catalog Browser (https://www.zophar.net/music/x68000, etc.)
+  const decodeHtml = (str: string) =>
+    str
+      .replace(/&amp;/g, '&')
+      .replace(/&quot;/g, '"')
+      .replace(/&#0*39;|&apos;/g, "'")
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/&nbsp;/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+  let zopharSystemsCache: {
+    expiresAt: number;
+    systems: Array<{slug: string; name: string; category: 'consoles' | 'computers' | 'formats'}>;
+  } | null = null;
+
+  app.get('/api/chiptunes/zophar/systems', async (_req, res) => {
+    try {
+      if (zopharSystemsCache && zopharSystemsCache.expiresAt > Date.now()) {
+        return res.json({systems: zopharSystemsCache.systems});
+      }
+      const upstream = await fetchWithTimeout(
+        'https://www.zophar.net/music/x68000',
+        {headers: {'User-Agent': 'Mozilla/5.0 BatoceraArchive/1.0'}},
+        10000
+      );
+      if (!upstream.ok) {
+        return res.status(502).json({error: `Zophar indisponible (HTTP ${upstream.status}).`});
+      }
+      const html = await upstream.text();
+      const sidebarMatch = html.match(/<div id="sidebar">([\s\S]*?)<h2>Music By Letter<\/h2>/i);
+      const sidebarHtml = sidebarMatch ? sidebarMatch[1] : '';
+      const systems: Array<{slug: string; name: string; category: 'consoles' | 'computers' | 'formats'}> =
+        [];
+
+      const extractSection = (
+        heading: string,
+        category: 'consoles' | 'computers' | 'formats'
+      ) => {
+        const secRegex = new RegExp(`<h2>${heading}<\\/h2>\\s*<ul>([\\s\\S]*?)<\\/ul>`, 'i');
+        const m = sidebarHtml.match(secRegex);
+        if (!m) return;
+        const linkRegex = /href="\/music\/([^"/?#]+)">([^<]+)<\/a>/gi;
+        let lm: RegExpExecArray | null;
+        while ((lm = linkRegex.exec(m[1])) !== null) {
+          const slug = lm[1].trim();
+          const name = decodeHtml(lm[2]);
+          if (slug && name && slug !== 'hsvc') {
+            systems.push({slug, name, category});
+          }
+        }
+      };
+
+      extractSection('Consoles', 'consoles');
+      extractSection('Computers', 'computers');
+      extractSection('Emulated Files', 'formats');
+
+      zopharSystemsCache = {
+        expiresAt: Date.now() + 6 * 60 * 60 * 1000,
+        systems,
+      };
+      return res.json({systems});
+    } catch (err) {
+      return res.status(502).json({
+        error: err instanceof Error ? err.message : "Zophar's Domain injoignable.",
+      });
+    }
+  });
+
+  app.get('/api/chiptunes/zophar/system', async (req, res) => {
+    try {
+      const slug = String(req.query.slug || 'x68000')
+        .trim()
+        .replace(/[^a-z0-9_-]/gi, '');
+      const page = Math.max(1, parseInt(String(req.query.page || '1'), 10) || 1);
+      const targetUrl =
+        page > 1
+          ? `https://www.zophar.net/music/${encodeURIComponent(slug)}?page=${page}`
+          : `https://www.zophar.net/music/${encodeURIComponent(slug)}`;
+
+      const upstream = await fetchWithTimeout(
+        targetUrl,
+        {headers: {'User-Agent': 'Mozilla/5.0 BatoceraArchive/1.0'}},
+        10000
+      );
+      if (!upstream.ok) {
+        return res.status(502).json({error: `Page Zophar indisponible (HTTP ${upstream.status}).`});
+      }
+      const html = await upstream.text();
+      const albums: ChiptuneAlbum[] = [];
+      const rowRegex =
+        /<tr class="regularrow[^"]*">([\s\S]*?)<\/tr>/gi;
+      let rm: RegExpExecArray | null;
+      while ((rm = rowRegex.exec(html)) !== null) {
+        const row = rm[1];
+        const linkMatch = row.match(
+          /<td class="name">\s*<a href="(\/music\/([^"/]+)\/([^"]+))">([^<]+)<\/a>/i
+        );
+        if (!linkMatch) continue;
+        const sysSlug = linkMatch[2];
+        const gameSlug = linkMatch[3];
+        const title = decodeHtml(linkMatch[4]);
+        const yearMatch = row.match(/<td class="year">([^<]*)<\/td>/i);
+        const devMatch = row.match(/<td class="developer">([^<]*)<\/td>/i);
+        const metaParts = [
+          sysSlug.toUpperCase(),
+          yearMatch ? decodeHtml(yearMatch[1]) : '',
+          devMatch ? decodeHtml(devMatch[1]) : '',
+        ].filter(Boolean);
+        albums.push({
+          identifier: `zophar:${sysSlug}/${gameSlug}`,
+          title,
+          creator: `${metaParts.join(' · ')} · Zophar`,
+          provider: 'zophar.net',
+          sourceUrl: `https://www.zophar.net${linkMatch[1]}`,
+        });
+      }
+
+      const hasNextPage = new RegExp(`href="[^"]*page=${page + 1}"`, 'i').test(html);
+      return res.json({slug, page, hasNextPage, albums});
+    } catch (err) {
+      return res.status(502).json({
+        error: err instanceof Error ? err.message : "Erreur lors de la lecture de Zophar's Domain.",
+      });
+    }
+  });
+
+  // Unified RetroTunes Search: queries chiptune.app (incl. VGMRips) + Zophar's Domain + Internet Archive OSTs
   app.get('/api/chiptunes/search', async (req, res) => {
     try {
       const q = String(req.query.q || '').trim();
@@ -2468,63 +2606,106 @@ Utilise exclusivement les gameId et gameName exacts de la liste fournie.`;
 
       const albums: ChiptuneAlbum[] = [];
 
-      // 1. Search chiptune.app archive (grouping matching playable chiptune files into game/album folders)
-      if (cleanTitle) {
-        try {
-          const chipRes = await fetchWithTimeout(
+      // 1. Search chiptune.app (incl. VGMRips mirror) + Zophar's Domain in parallel
+      const zopharPromise = cleanTitle
+        ? fetchWithTimeout(
+            `https://www.zophar.net/music/search?search=${encodeURIComponent(cleanTitle)}`,
+            {headers: {'User-Agent': 'Mozilla/5.0 BatoceraArchive/1.0'}},
+            7000
+          )
+            .then(async (zRes) => {
+              if (!zRes.ok) return [] as ChiptuneAlbum[];
+              const html = await zRes.text();
+              const foundZ: ChiptuneAlbum[] = [];
+              const rowRegex = /<tr class="regularrow[^"]*">([\s\S]*?)<\/tr>/gi;
+              let rm: RegExpExecArray | null;
+              while ((rm = rowRegex.exec(html)) !== null && foundZ.length < 10) {
+                const row = rm[1];
+                const linkMatch = row.match(
+                  /<td class="name">\s*<a href="(\/music\/([^"/]+)\/([^"]+))">([^<]+)<\/a>/i
+                );
+                if (!linkMatch) continue;
+                const consoleMatch = row.match(/<td class="console">([^<]*)<\/td>/i);
+                const yearMatch = row.match(/<td class="year">([^<]*)<\/td>/i);
+                const info = [
+                  consoleMatch ? decodeHtml(consoleMatch[1]) : linkMatch[2].toUpperCase(),
+                  yearMatch ? decodeHtml(yearMatch[1]) : '',
+                  'Zophar MP3',
+                ]
+                  .filter(Boolean)
+                  .join(' · ');
+                foundZ.push({
+                  identifier: `zophar:${linkMatch[2]}/${linkMatch[3]}`,
+                  title: decodeHtml(linkMatch[4]),
+                  creator: info,
+                  provider: 'zophar.net',
+                  sourceUrl: `https://www.zophar.net${linkMatch[1]}`,
+                });
+              }
+              return foundZ;
+            })
+            .catch(() => [] as ChiptuneAlbum[])
+        : Promise.resolve([] as ChiptuneAlbum[]);
+
+      const chiptunePromise = cleanTitle
+        ? fetchWithTimeout(
             `https://chiptune.app/api/search?query=${encodeURIComponent(cleanTitle)}&limit=180`,
             {headers: {'User-Agent': 'Mozilla/5.0 BatoceraArchive/1.0'}},
             8000
-          );
-          if (chipRes.ok) {
-            const chipData = (await chipRes.json()) as {
-              items?: Array<{file?: string; song_id?: string; href?: string}>;
-            };
-            const folderCounts = new Map<string, {title: string; creator: string; count: number}>();
-            for (const item of chipData.items || []) {
-              if (!item.file) continue;
-              const ext = getFileExtension(item.file);
-              if (!isPlayableAudioExt(ext)) continue;
-              const lastSlash = item.file.lastIndexOf('/');
-              if (lastSlash <= 0) continue;
-              const folderPath = item.file.slice(0, lastSlash);
-              const parts = folderPath.split('/');
-              const folderName = parts[parts.length - 1] || folderPath;
-              const rootCollection = parts[0] || 'chiptune.app';
-              const existing = folderCounts.get(folderPath);
-              if (existing) {
-                existing.count += 1;
-              } else {
-                folderCounts.set(folderPath, {
-                  title: folderName,
-                  creator: `${rootCollection} (${ext.toUpperCase()})`,
-                  count: 1,
-                });
+          )
+            .then(async (chipRes) => {
+              if (!chipRes.ok) return [] as ChiptuneAlbum[];
+              const chipData = (await chipRes.json()) as {
+                items?: Array<{file?: string; song_id?: string; href?: string}>;
+              };
+              const folderCounts = new Map<
+                string,
+                {title: string; creator: string; count: number; isVgmRips: boolean}
+              >();
+              for (const item of chipData.items || []) {
+                if (!item.file) continue;
+                const ext = getFileExtension(item.file);
+                if (!isPlayableAudioExt(ext)) continue;
+                const lastSlash = item.file.lastIndexOf('/');
+                if (lastSlash <= 0) continue;
+                const folderPath = item.file.slice(0, lastSlash);
+                const parts = folderPath.split('/');
+                const folderName = parts[parts.length - 1] || folderPath;
+                const rootCollection = parts[0] || 'chiptune.app';
+                const isVgmRips = rootCollection === 'VGM Rips';
+                const existing = folderCounts.get(folderPath);
+                if (existing) {
+                  existing.count += 1;
+                } else {
+                  folderCounts.set(folderPath, {
+                    title: folderName,
+                    creator: `${isVgmRips ? 'VGMRips' : rootCollection} (${ext.toUpperCase()})`,
+                    count: 1,
+                    isVgmRips,
+                  });
+                }
               }
-            }
 
-            const matchedFolders = Array.from(folderCounts.entries())
-              .sort((a, b) => b[1].count - a[1].count)
-              .slice(0, 12);
+              return Array.from(folderCounts.entries())
+                .sort((a, b) => b[1].count - a[1].count)
+                .slice(0, 12)
+                .map(([folderPath, info]) => ({
+                  identifier: `chiptune:${folderPath}`,
+                  title: info.title,
+                  creator: `${info.creator} · ${info.isVgmRips ? 'VGMRips' : 'chiptune.app'}`,
+                  trackCount: info.count,
+                  provider: info.isVgmRips ? ('vgmrips' as const) : ('chiptune.app' as const),
+                  sourceUrl: `https://chiptune.app/browse/${folderPath
+                    .split('/')
+                    .map(encodeURIComponent)
+                    .join('/')}`,
+                }));
+            })
+            .catch(() => [] as ChiptuneAlbum[])
+        : Promise.resolve([] as ChiptuneAlbum[]);
 
-            for (const [folderPath, info] of matchedFolders) {
-              albums.push({
-                identifier: `chiptune:${folderPath}`,
-                title: info.title,
-                creator: `${info.creator} · chiptune.app`,
-                trackCount: info.count,
-                provider: 'chiptune.app',
-                sourceUrl: `https://chiptune.app/browse/${folderPath
-                  .split('/')
-                  .map(encodeURIComponent)
-                  .join('/')}`,
-              });
-            }
-          }
-        } catch {
-          // fallback cleanly to Archive.org
-        }
-      }
+      const [chipMatches, zopharMatches] = await Promise.all([chiptunePromise, zopharPromise]);
+      albums.push(...chipMatches, ...zopharMatches);
 
       // 2. Complement / Fallback with Internet Archive OSTs (MP3/OGG)
       try {
@@ -2543,9 +2724,9 @@ Utilise exclusivement les gameId et gameName exacts de la liste fournie.`;
 
         const searchUrl = `https://archive.org/advancedsearch.php?q=${encodeURIComponent(
           luceneQuery
-        )}&fl[]=identifier,title,creator,downloads&sort[]=downloads+desc&rows=12&output=json`;
+        )}&fl[]=identifier,title,creator,downloads&sort[]=downloads+desc&rows=10&output=json`;
 
-        const iaRes = await fetchWithTimeout(searchUrl, undefined, 8000);
+        const iaRes = await fetchWithTimeout(searchUrl, undefined, 7000);
         if (iaRes.ok) {
           const data = (await iaRes.json()) as {
             response?: {
@@ -2574,7 +2755,7 @@ Utilise exclusivement les gameId et gameName exacts de la liste fournie.`;
           }
         }
       } catch {
-        // ignore if Archive.org times out when chiptune.app already returned matches
+        // ignore if Archive.org times out when primary sources already returned matches
       }
 
       return res.json({albums});
@@ -2588,12 +2769,80 @@ Utilise exclusivement les gameId et gameName exacts de la liste fournie.`;
     }
   });
 
-  // Tracklist Fetcher for BOTH chiptune.app directories AND Internet Archive items
+  // Tracklist Fetcher for chiptune.app (incl. VGMRips), Zophar's Domain, AND Internet Archive items
   app.get('/api/chiptunes/tracks/:identifier', async (req, res) => {
     try {
       const identifier = String(req.params.identifier || '').trim();
       if (!identifier) {
         return res.status(400).json({error: 'Identifiant album requis.'});
+      }
+
+      // Case 0: Zophar's Domain (`zophar:<sysSlug>/<gameSlug>`)
+      if (identifier.startsWith('zophar:')) {
+        const zPath = identifier.slice('zophar:'.length).replace(/^\/+/, '');
+        const zUrl = `https://www.zophar.net/music/${zPath
+          .split('/')
+          .map((s) => encodeURIComponent(s))
+          .join('/')}`;
+        const zRes = await fetchWithTimeout(
+          zUrl,
+          {headers: {'User-Agent': 'Mozilla/5.0 BatoceraArchive/1.0'}},
+          10000
+        );
+        if (!zRes.ok) {
+          return res.status(502).json({error: `Album Zophar inaccessible (HTTP ${zRes.status}).`});
+        }
+        const html = await zRes.text();
+        const titleMatch = html.match(/<title>([^<]+)<\/title>/i);
+        const albumTitle = titleMatch
+          ? decodeHtml(titleMatch[1].replace(/\s*-\s*Zophar's Domain.*$/i, ''))
+          : zPath;
+        const mediaPathMatch = html.match(/mediaPath\s*=\s*'([^']+)'/i);
+        const tracksArrayMatch = html.match(/tracks\s*=\s*(\[[\s\S]*?\])\s*,\s*(?:buildTrack|trackCount|extension|$)/i);
+
+        if (!mediaPathMatch || !tracksArrayMatch) {
+          return res.json({albumTitle, tracks: []});
+        }
+
+        const mediaPath = mediaPathMatch[1].endsWith('/')
+          ? mediaPathMatch[1]
+          : `${mediaPathMatch[1]}/`;
+
+        // Sanitize trailing commas just in case
+        const sanitizedJson = tracksArrayMatch[1].replace(/,\s*]/g, ']');
+        const parsedTracks = JSON.parse(sanitizedJson) as Array<{
+          track?: number;
+          name?: string;
+          length?: string;
+          file?: string;
+        }>;
+
+        const sysLabel = zPath.split('/')[0]?.toUpperCase() || 'Zophar';
+        const tracks: ChiptuneTrack[] = parsedTracks
+          .filter((t) => Boolean(t.file))
+          .map((t, idx) => {
+            let durSec: number | undefined;
+            if (t.length && /^\d+:\d+$/.test(t.length.trim())) {
+              const [m, s] = t.length.trim().split(':').map(Number);
+              durSec = m * 60 + s;
+            }
+            const rawMp3Url = /^https?:\/\//i.test(t.file!)
+              ? t.file!
+              : `${mediaPath}${t.file!.replace(/^\/+/, '')}`;
+            return {
+              id: `zophar:${zPath}:${t.track ?? idx + 1}`,
+              albumIdentifier: identifier,
+              albumTitle,
+              title: decodeHtml(t.name || `Piste ${idx + 1}`),
+              artist: `${sysLabel} · Zophar's Domain`,
+              format: getFileExtension(t.file!).toUpperCase() || 'MP3',
+              trackNumber: typeof t.track === 'number' ? t.track : idx + 1,
+              durationSeconds: durSec,
+              streamUrl: `/api/chiptunes/stream?url=${encodeURIComponent(rawMp3Url)}`,
+            };
+          });
+
+        return res.json({albumTitle, tracks});
       }
 
       // Case 1: chiptune.app directory (`chiptune:<folderPath>`)
@@ -2734,7 +2983,12 @@ Utilise exclusivement les gameId et gameName exacts de la liste fournie.`;
 
       // Direct MP3/OGG/M4A proxy with 206 Range pass-through
       if (!CHIPTUNE_SYNTH_EXTS.has(ext)) {
-        const headers: Record<string, string> = {};
+        const headers: Record<string, string> = {
+          'User-Agent': 'Mozilla/5.0 BatoceraArchive/1.0',
+        };
+        if (parsed.hostname.endsWith('zophar.net')) {
+          headers.Referer = 'https://www.zophar.net/';
+        }
         if (req.headers.range) headers.Range = String(req.headers.range);
         const upstream = await fetchWithTimeout(
           parsed.toString(),

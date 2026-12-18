@@ -36,6 +36,7 @@ import {
   setGlobalBatoceraServerUrl,
   useDirectoryPermissionState,
 } from './hooks/useResolvedMediaUrl';
+import {cleanAndDeduplicateGames} from './lib/catalogCleanup';
 import {isPrivateLanUrl, type DirectoryPickerHandle} from './lib/localDirectoryParser';
 import {
   DEFAULT_CONNECTION_CONFIG,
@@ -90,7 +91,8 @@ async function fetchServerLibraryState(): Promise<{
 } | null> {
   try {
     const res = await fetch('/api/library/state');
-    if (!res.ok) return null;
+    const contentType = res.headers.get('content-type') || '';
+    if (!res.ok || !contentType.includes('application/json')) return null;
     const data = (await res.json()) as {
       state?: {
         games?: GameRecord[];
@@ -146,6 +148,7 @@ export default function App() {
     focusAxis?: string;
   } | null>(null);
   const [hydrated, setHydrated] = useState(false);
+  const savedScrollYRef = useRef(0);
 
   const dirPermission = useDirectoryPermissionState();
 
@@ -210,13 +213,17 @@ export default function App() {
       let chosenStats = storedStats;
 
       if (!idbHasRealSync && serverHasRealSync && serverState) {
-        chosenGames = serverState.games;
+        chosenGames = cleanAndDeduplicateGames(serverState.games);
         chosenConfig = serverState.connectionConfig;
         if (serverState.quizStats) chosenStats = serverState.quizStats;
         void saveGamesToDb(chosenGames);
         void saveMetaValue('connection_config', chosenConfig);
       } else if (idbHasRealSync && !serverHasRealSync) {
-        void pushServerLibraryState(storedGames, storedConfig, storedStats);
+        chosenGames = cleanAndDeduplicateGames(storedGames);
+        if (chosenGames.length !== storedGames.length) {
+          void saveGamesToDb(chosenGames);
+        }
+        void pushServerLibraryState(chosenGames, storedConfig, storedStats);
       } else if (chosenGames.length === 0) {
         chosenGames = DEMO_GAMES;
         await saveGamesToDb(DEMO_GAMES);
@@ -224,6 +231,15 @@ export default function App() {
           await saveDossierToDb(d);
         }
         await saveExhibitionsToDb(DEMO_EXHIBITIONS);
+      } else {
+        const cleaned = cleanAndDeduplicateGames(chosenGames);
+        if (cleaned.length !== chosenGames.length) {
+          chosenGames = cleaned;
+          void saveGamesToDb(chosenGames);
+          if (idbHasRealSync) {
+            void pushServerLibraryState(chosenGames, chosenConfig, chosenStats);
+          }
+        }
       }
 
       setGames(chosenGames);
@@ -367,11 +383,27 @@ export default function App() {
   const selectedGame = selectedGameId ? games.find((g) => g.id === selectedGameId) : undefined;
 
   const handleSelectGame = (game: GameRecord) => {
+    if (!selectedGameId) {
+      savedScrollYRef.current = window.scrollY;
+    }
     setSelectedGameId(game.id);
     window.scrollTo({top: 0, behavior: 'smooth'});
   };
 
+  const handleBackFromGame = () => {
+    setSelectedGameId(null);
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        window.scrollTo({
+          top: savedScrollYRef.current,
+          behavior: 'instant' as ScrollBehavior,
+        });
+      });
+    });
+  };
+
   const handleNavigate = (next: ActiveSection) => {
+    savedScrollYRef.current = 0;
     setSelectedGameId(null);
     setSection(next);
     window.scrollTo({top: 0, behavior: 'smooth'});
@@ -389,12 +421,13 @@ export default function App() {
       for (const g of incoming) byId.set(g.id, g);
       finalGames = Array.from(byId.values());
     }
+    finalGames = cleanAndDeduplicateGames(finalGames);
     setGames(finalGames);
     setConnectionConfig(nextConfig);
     setGlobalBatoceraServerUrl(nextConfig.serverUrl || '');
     setSelectedGameId(null);
     setSyncNotice(
-      `${finalGames.length} fiches XML sauvegardées (${nextConfig.connectedSystems.length || 1} système(s)).`
+      `${finalGames.length} fiches XML nettoyées et sauvegardées (${nextConfig.connectedSystems.length || 1} système(s)).`
     );
     await Promise.all([
       saveGamesToDb(finalGames),
@@ -503,14 +536,14 @@ export default function App() {
     await saveMetaValue('quiz_stats', nextStats);
   };
 
-  const navItems: Array<{id: ActiveSection; label: string}> = [
-    {id: 'home', label: 'Accueil'},
-    {id: 'library', label: 'Vidéothèque'},
-    {id: 'retrotunes', label: 'RetroTunes'},
-    {id: 'museum', label: 'Histoire'},
-    {id: 'comparator', label: 'Parallèles'},
-    {id: 'anecdotes', label: 'Anecdotes'},
-    {id: 'quiz', label: 'Quiz'},
+  const navItems: Array<{id: ActiveSection; label: string; color: string}> = [
+    {id: 'home', label: 'Accueil', color: 'text-[#5EA2F8] border-[#5EA2F8]'},
+    {id: 'library', label: 'Vidéothèque', color: 'text-[#38BDF8] border-[#38BDF8]'},
+    {id: 'retrotunes', label: 'RetroTunes', color: 'text-[#34D399] border-[#34D399]'},
+    {id: 'museum', label: 'Histoire', color: 'text-[#FBBF24] border-[#FBBF24]'},
+    {id: 'comparator', label: 'Parallèles', color: 'text-[#A78BFA] border-[#A78BFA]'},
+    {id: 'anecdotes', label: 'Anecdotes', color: 'text-[#FB7185] border-[#FB7185]'},
+    {id: 'quiz', label: 'Quiz', color: 'text-[#22D3EE] border-[#22D3EE]'},
   ];
 
   const showDirPromptBanner =
@@ -546,7 +579,7 @@ export default function App() {
       />
 
       {/* Compact Midnight Blue 3-Zone Top Bar */}
-      <header className="sticky top-0 z-30 h-12 border-b border-[#94A3C4]/15 bg-[#070B14]/92 backdrop-blur-md">
+      <header className="sticky top-0 z-30 h-12 border-b border-[#5EA2F8]/20 bg-[#070B14]/94 backdrop-blur-md">
         <div className="mx-auto flex h-full max-w-7xl items-center justify-between gap-4 px-3 sm:px-5">
           <button
             type="button"
@@ -564,7 +597,7 @@ export default function App() {
                 onClick={() => handleNavigate(item.id)}
                 className={`py-1 transition-colors whitespace-nowrap shrink-0 ${
                   section === item.id && !selectedGame
-                    ? 'text-[#5EA2F8] border-b border-[#5EA2F8]'
+                    ? `${item.color} border-b-2`
                     : 'text-[#94A3C4] hover:text-[#EEF2FA]'
                 }`}
               >
@@ -621,79 +654,87 @@ export default function App() {
           <div className="py-16 text-center text-xs text-[#94A3C4]">
             Ouverture de l’archive locale…
           </div>
-        ) : selectedGame ? (
-          <GameDetailView
-            game={selectedGame}
-            allGames={games}
-            cachedDossier={dossiers[selectedGame.id]}
-            connectionConfig={connectionConfig}
-            activeTrack={activeTrack}
-            isPlayingAudio={isPlaying}
-            onPlayTrackList={handlePlayTrackList}
-            onToggleAudioPlay={handleTogglePlay}
-            onOpenSettings={() => setConnectSheetOpen(true)}
-            onBack={() => setSelectedGameId(null)}
-            onSelectGame={handleSelectGame}
-            onUpdateGame={handleUpdateGame}
-            onDossierLoaded={handleDossierLoaded}
-            onCompareWith={handleCompareWith}
-          />
-        ) : section === 'home' ? (
-          <HomeHubView
-            games={games}
-            dossiers={dossiers}
-            exhibitionCount={exhibitions.length}
-            anecdoteCount={totalAnecdoteCount}
-            quizStats={quizStats}
-            connectionConfig={connectionConfig}
-            onNavigate={handleNavigate}
-            onSelectGame={handleSelectGame}
-          />
-        ) : section === 'library' ? (
-          <VideoLibraryView games={games} onSelectGame={handleSelectGame} />
-        ) : section === 'retrotunes' ? (
-          <RetroTunesView
-            games={games}
-            activeTrack={activeTrack}
-            isPlaying={isPlaying}
-            audioBuffering={audioBuffering}
-            shuffleMode={shuffleMode}
-            onToggleShuffle={() => setShuffleMode((s) => !s)}
-            onPlayTrackList={handlePlayTrackList}
-            onTogglePlay={handleTogglePlay}
-          />
-        ) : section === 'museum' ? (
-          <HistoryMuseumView
-            games={games}
-            exhibitions={exhibitions}
-            onSelectGame={handleSelectGame}
-            onComparePair={(a, b, axis) => handleCompareWith(a, b, axis)}
-            onExhibitionsUpdated={handleExhibitionsUpdated}
-          />
-        ) : section === 'comparator' ? (
-          <ComparatorView
-            games={games}
-            initialPair={compareSeed}
-            getCachedComparison={getCachedComparison}
-            onSaveComparison={handleSaveComparison}
-            onSelectGame={handleSelectGame}
-          />
-        ) : section === 'anecdotes' ? (
-          <AnecdotesView
-            games={games}
-            dossiers={dossiers}
-            cachedAnecdotes={cachedAnecdotes}
-            onAnecdotesAdded={handleAnecdotesAdded}
-            onSelectGame={handleSelectGame}
-          />
         ) : (
-          <QuizView
-            games={games}
-            starterQuestions={DEMO_QUIZ}
-            stats={quizStats}
-            onRecordAnswer={handleRecordQuizAnswer}
-            onSelectGame={handleSelectGame}
-          />
+          <>
+            {selectedGame && (
+              <GameDetailView
+                game={selectedGame}
+                allGames={games}
+                cachedDossier={dossiers[selectedGame.id]}
+                connectionConfig={connectionConfig}
+                activeTrack={activeTrack}
+                isPlayingAudio={isPlaying}
+                onPlayTrackList={handlePlayTrackList}
+                onToggleAudioPlay={handleTogglePlay}
+                onOpenSettings={() => setConnectSheetOpen(true)}
+                onBack={handleBackFromGame}
+                onSelectGame={handleSelectGame}
+                onUpdateGame={handleUpdateGame}
+                onDossierLoaded={handleDossierLoaded}
+                onCompareWith={handleCompareWith}
+              />
+            )}
+
+            <div className={selectedGame ? 'hidden' : 'block'}>
+              {section === 'home' ? (
+                <HomeHubView
+                  games={games}
+                  dossiers={dossiers}
+                  exhibitionCount={exhibitions.length}
+                  anecdoteCount={totalAnecdoteCount}
+                  quizStats={quizStats}
+                  connectionConfig={connectionConfig}
+                  onNavigate={handleNavigate}
+                  onSelectGame={handleSelectGame}
+                />
+              ) : section === 'library' ? (
+                <VideoLibraryView games={games} onSelectGame={handleSelectGame} />
+              ) : section === 'retrotunes' ? (
+                <RetroTunesView
+                  games={games}
+                  activeTrack={activeTrack}
+                  isPlaying={isPlaying}
+                  audioBuffering={audioBuffering}
+                  shuffleMode={shuffleMode}
+                  onToggleShuffle={() => setShuffleMode((s) => !s)}
+                  onPlayTrackList={handlePlayTrackList}
+                  onTogglePlay={handleTogglePlay}
+                />
+              ) : section === 'museum' ? (
+                <HistoryMuseumView
+                  games={games}
+                  exhibitions={exhibitions}
+                  onSelectGame={handleSelectGame}
+                  onComparePair={(a, b, axis) => handleCompareWith(a, b, axis)}
+                  onExhibitionsUpdated={handleExhibitionsUpdated}
+                />
+              ) : section === 'comparator' ? (
+                <ComparatorView
+                  games={games}
+                  initialPair={compareSeed}
+                  getCachedComparison={getCachedComparison}
+                  onSaveComparison={handleSaveComparison}
+                  onSelectGame={handleSelectGame}
+                />
+              ) : section === 'anecdotes' ? (
+                <AnecdotesView
+                  games={games}
+                  dossiers={dossiers}
+                  cachedAnecdotes={cachedAnecdotes}
+                  onAnecdotesAdded={handleAnecdotesAdded}
+                  onSelectGame={handleSelectGame}
+                />
+              ) : (
+                <QuizView
+                  games={games}
+                  starterQuestions={DEMO_QUIZ}
+                  stats={quizStats}
+                  onRecordAnswer={handleRecordQuizAnswer}
+                  onSelectGame={handleSelectGame}
+                />
+              )}
+            </div>
+          </>
         )}
       </main>
 
@@ -807,7 +848,7 @@ export default function App() {
             type="button"
             onClick={() => handleNavigate('library')}
             className={`flex min-h-[44px] flex-col items-center justify-center gap-0.5 text-[10px] font-medium ${
-              section === 'library' && !selectedGame ? 'text-[#5EA2F8]' : 'text-[#94A3C4]'
+              section === 'library' && !selectedGame ? 'text-[#38BDF8]' : 'text-[#94A3C4]'
             }`}
           >
             <Film className="h-4 w-4" />
@@ -818,7 +859,7 @@ export default function App() {
             type="button"
             onClick={() => handleNavigate('retrotunes')}
             className={`flex min-h-[44px] flex-col items-center justify-center gap-0.5 text-[10px] font-medium ${
-              section === 'retrotunes' && !selectedGame ? 'text-[#5EA2F8]' : 'text-[#94A3C4]'
+              section === 'retrotunes' && !selectedGame ? 'text-[#34D399]' : 'text-[#94A3C4]'
             }`}
           >
             <Headphones className="h-4 w-4" />
@@ -829,7 +870,7 @@ export default function App() {
             type="button"
             onClick={() => handleNavigate('museum')}
             className={`flex min-h-[44px] flex-col items-center justify-center gap-0.5 text-[10px] font-medium ${
-              section === 'museum' && !selectedGame ? 'text-[#5EA2F8]' : 'text-[#94A3C4]'
+              section === 'museum' && !selectedGame ? 'text-[#FBBF24]' : 'text-[#94A3C4]'
             }`}
           >
             <Landmark className="h-4 w-4" />
@@ -840,7 +881,7 @@ export default function App() {
             type="button"
             onClick={() => handleNavigate('quiz')}
             className={`flex min-h-[44px] flex-col items-center justify-center gap-0.5 text-[10px] font-medium ${
-              section === 'quiz' && !selectedGame ? 'text-[#5EA2F8]' : 'text-[#94A3C4]'
+              section === 'quiz' && !selectedGame ? 'text-[#22D3EE]' : 'text-[#94A3C4]'
             }`}
           >
             <HelpCircle className="h-4 w-4" />

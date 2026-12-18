@@ -169,7 +169,7 @@ export interface ChiptuneAlbum {
   creator?: string;
   downloads?: number;
   trackCount?: number;
-  provider?: 'chiptune.app' | 'archive.org';
+  provider?: 'chiptune.app' | 'vgmrips' | 'zophar.net' | 'archive.org';
   sourceUrl: string;
 }
 

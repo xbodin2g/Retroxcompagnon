@@ -5,7 +5,7 @@ import type {
   QuizQuestion,
 } from '../types';
 
-export const HERO_MUSEUM_IMAGE = '/src/assets/images/museum_exhibition_hero_1797499547958.jpg';
+export const HERO_MUSEUM_IMAGE = './src/assets/images/museum_exhibition_hero_1797499547958.jpg';
 
 export const DEMO_GAMES: GameRecord[] = [
   {
@@ -22,7 +22,7 @@ export const DEMO_GAMES: GameRecord[] = [
     players: '1',
     rating: 0.92,
     desc: "Réinterprétation ambitieuse du premier épisode NES sur 16-bits. Simon Belmont manie un fouet orientable dans huit directions et traverse des salles exploitant les rotations et zooms du Mode 7 de la Super Nintendo.",
-    image: '/src/assets/images/exhibit_gothic_castle_1797499547242.jpg',
+    image: './src/assets/images/exhibit_gothic_castle_1797499547242.jpg',
     source: 'demo',
     favorite: true,
     curatorialPlate: 'castlevania',
@@ -61,7 +61,7 @@ export const DEMO_GAMES: GameRecord[] = [
     players: '1',
     rating: 0.96,
     desc: "Chef-d'œuvre d'atmosphère réalisé par Yoshio Sakamoto sur une cartouche de 24 mégabits. Samus Aran explore la planète Zebes sans aucun dialogue, guidée uniquement par le level design, la narration environnementale et la carte interactive.",
-    image: '/src/assets/images/exhibit_starship_16bit_1797499549517.jpg',
+    image: './src/assets/images/exhibit_starship_16bit_1797499549517.jpg',
     source: 'demo',
     favorite: true,
     curatorialPlate: 'metroid',
@@ -81,7 +81,7 @@ export const DEMO_GAMES: GameRecord[] = [
     players: '1-2',
     rating: 0.94,
     desc: "Développé en collaboration avec le studio Ancient de Yuzo Koshiro, ce beat'em up rivalise directement avec les bornes d'arcade Capcom grâce à ses sprites imposants, ses coups spéciaux variés et sa bande-son house/techno légendaire.",
-    image: '/src/assets/images/exhibit_street_brawler_1797499550672.jpg',
+    image: './src/assets/images/exhibit_street_brawler_1797499550672.jpg',
     source: 'demo',
     favorite: false,
     curatorialPlate: 'streetofrage',
@@ -101,7 +101,7 @@ export const DEMO_GAMES: GameRecord[] = [
     players: '1',
     rating: 0.86,
     desc: "Conçu par Yu Suzuki sur la carte arcade Sega X Board à technologie Super Scaler. Son célèbre cockpit hydraulique inclinable et sa vitesse de zoom de sprites ont inspiré les cinémas dynamiques et marqué la culture pop jusqu'à Terminator 2.",
-    image: '/src/assets/images/exhibit_cyber_arcade_1797499548444.jpg',
+    image: './src/assets/images/exhibit_cyber_arcade_1797499548444.jpg',
     source: 'demo',
     favorite: false,
     curatorialPlate: 'afterburner',
@@ -140,7 +140,7 @@ export const DEMO_GAMES: GameRecord[] = [
     players: '1-2',
     rating: 0.95,
     desc: "Apogée du combat à l'arme blanche sur Neo Geo MVS/AES. Alors que l'arcade privilégie les combos rapides à la Street Fighter, SNK impose la patience, la lecture de l'adversaire, les parades fatales et des zooms dynamiques de caméra.",
-    image: '/src/assets/images/exhibit_samurai_neogeo_1797499550192.jpg',
+    image: './src/assets/images/exhibit_samurai_neogeo_1797499550192.jpg',
     source: 'demo',
     favorite: true,
     curatorialPlate: 'samurai',

@@ -1,5 +1,6 @@
 import {XMLParser} from 'fast-xml-parser';
 import type {GameRecord} from '../types';
+import {cleanAndDeduplicateGames, shouldExcludeGameEntry} from './catalogCleanup';
 
 export interface MediaLinkCounts {
   images: number;
@@ -224,13 +225,16 @@ export function parseXmlStringToGames(
   const list = Array.isArray(rawGames) ? rawGames : [rawGames];
   const mediaLinks: MediaLinkCounts = {images: 0, videos: 0, manuals: 0};
 
-  const games = list
+  const parsedGames = list
     .filter((g) => g && (g.name || g.path))
     .map((g, idx) => {
       const romPath = String(g.path || `./jeu-${idx + 1}`);
       const fallbackTitle =
         romPath.split('/').pop()?.replace(/\.[^.]+$/, '') || `Jeu ${idx + 1}`;
       const name = String(g.name || fallbackTitle);
+      if (shouldExcludeGameEntry(romPath, name)) {
+        return null;
+      }
       const releaseDate = g.releasedate ? String(g.releasedate) : undefined;
       const ratingRaw = g.rating !== undefined ? Number(g.rating) : undefined;
       const rating =
@@ -243,10 +247,6 @@ export function parseXmlStringToGames(
       const marquee = buildMediaReference(systemHttpBaseUrl, systemCode, g.marquee);
       const video = buildMediaReference(systemHttpBaseUrl, systemCode, g.video);
       const manual = buildMediaReference(systemHttpBaseUrl, systemCode, g.manual);
-
-      if (image || thumbnail || marquee) mediaLinks.images += 1;
-      if (video) mediaLinks.videos += 1;
-      if (manual) mediaLinks.manuals += 1;
 
       return {
         id: `${systemCode}:${g['@_id'] ?? romPath ?? idx}`,
@@ -269,7 +269,15 @@ export function parseXmlStringToGames(
         manual,
         source: systemHttpBaseUrl ? 'batocera' : 'xml',
       } satisfies GameRecord;
-    });
+    })
+    .filter((g): g is NonNullable<typeof g> => g !== null);
+
+  const games = cleanAndDeduplicateGames(parsedGames);
+  for (const g of games) {
+    if (g.image || g.thumbnail || g.marquee) mediaLinks.images += 1;
+    if (g.video) mediaLinks.videos += 1;
+    if (g.manual) mediaLinks.manuals += 1;
+  }
 
   return {games, mediaLinks};
 }
