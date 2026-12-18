@@ -194,7 +194,12 @@ export const RetroTunesView: React.FC<RetroTunesViewProps> = ({
   }, []);
 
   const searchSoundtracks = useCallback(
-    async (query: string, systemHint: string, autoLoadFirst = false) => {
+    async (
+      query: string,
+      systemHint: string,
+      autoLoadFirst = false,
+      systemNameHint = ''
+    ) => {
       setSearching(true);
       setSearchError(null);
       setAlbums([]);
@@ -206,6 +211,7 @@ export const RetroTunesView: React.FC<RetroTunesViewProps> = ({
         const params = new URLSearchParams();
         if (query.trim()) params.set('q', query.trim());
         if (systemHint.trim()) params.set('system', systemHint.trim());
+        if (systemNameHint.trim()) params.set('systemName', systemNameHint.trim());
 
         const {ok, data} = await fetchJsonSafe<{albums?: ChiptuneAlbum[]; error?: string}>(
           `/api/chiptunes/search?${params.toString()}`
@@ -320,7 +326,7 @@ export const RetroTunesView: React.FC<RetroTunesViewProps> = ({
     if (mode === 'library' && games.length > 0 && !selectedGame) {
       const first = games[0];
       setSelectedGame(first);
-      void searchSoundtracks(first.name, '', true);
+      void searchSoundtracks(first.name, first.system, true, first.systemName);
     } else if (mode === 'browse') {
       void loadChiptuneBrowse('/');
     } else if (mode === 'vgmrips') {
@@ -335,7 +341,7 @@ export const RetroTunesView: React.FC<RetroTunesViewProps> = ({
 
   const handleSelectGame = (game: GameRecord) => {
     setSelectedGame(game);
-    void searchSoundtracks(game.name, '', true);
+    void searchSoundtracks(game.name, game.system, true, game.systemName);
   };
 
   const handleSearchSubmit = (e: React.FormEvent) => {
@@ -883,6 +889,7 @@ export const RetroTunesView: React.FC<RetroTunesViewProps> = ({
                                 isSelected ? 'text-[#34D399]' : 'text-[#EEF2FA]'
                               }`}
                             >
+                              {album.isPriorityMachine ? '★ ' : ''}
                               {album.title}
                             </span>
                             <span
@@ -892,6 +899,7 @@ export const RetroTunesView: React.FC<RetroTunesViewProps> = ({
                             </span>
                           </div>
                           <div className="text-[11px] text-[#94A3C4] truncate">
+                            {album.machine ? `${album.machine} · ` : ''}
                             {album.creator || badge.label}
                           </div>
                         </div>

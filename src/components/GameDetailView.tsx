@@ -1,10 +1,11 @@
-import React, {useEffect, useState} from 'react';
+import React, {useEffect, useMemo, useState} from 'react';
 import {
   ArrowLeft,
   BookOpen,
   Check,
   ChevronDown,
   ChevronUp,
+  ExternalLink,
   Film,
   GitCompareArrows,
   Headphones,
@@ -69,7 +70,8 @@ export const GameDetailView: React.FC<GameDetailViewProps> = ({
   const [noteDraft, setNoteDraft] = useState(game.personalNote || '');
   const [noteSaved, setNoteSaved] = useState(false);
   const [loadingAudio, setLoadingAudio] = useState(false);
-  const [audioAlbumTitle, setAudioAlbumTitle] = useState<string | null>(null);
+  const [audioAlbums, setAudioAlbums] = useState<ChiptuneAlbum[]>([]);
+  const [selectedAudioAlbum, setSelectedAudioAlbum] = useState<ChiptuneAlbum | null>(null);
   const [audioTracks, setAudioTracks] = useState<ChiptuneTrack[]>([]);
   const [audioError, setAudioError] = useState<string | null>(null);
   const [videoFailed, setVideoFailed] = useState(false);
@@ -82,37 +84,92 @@ export const GameDetailView: React.FC<GameDetailViewProps> = ({
     setMediaMode('image');
     setNoteDraft(game.personalNote || '');
     setLaunchStatus(null);
-    setAudioAlbumTitle(null);
+    setAudioAlbums([]);
+    setSelectedAudioAlbum(null);
     setAudioTracks([]);
     setAudioError(null);
     setVideoFailed(false);
   }, [game.id, cachedDossier, game.personalNote]);
 
-  const loadGameSoundtrack = async () => {
-    setMediaMode('audio');
-    if (audioTracks.length > 0 || loadingAudio) return;
-    setLoadingAudio(true);
+  const audioMachineGroups = useMemo(() => {
+    const groups: Array<{
+      machine: string;
+      isPriority: boolean;
+      albums: ChiptuneAlbum[];
+    }> = [];
+    const byKey = new Map<string, number>();
+
+    for (const album of audioAlbums) {
+      const machineLabel = (album.machine || 'Autres machines').trim();
+      const key = `${album.isPriorityMachine ? '1' : '0'}::${machineLabel.toLowerCase()}`;
+      const existingIdx = byKey.get(key);
+      if (existingIdx !== undefined) {
+        groups[existingIdx].albums.push(album);
+      } else {
+        byKey.set(key, groups.length);
+        groups.push({
+          machine: machineLabel,
+          isPriority: Boolean(album.isPriorityMachine),
+          albums: [album],
+        });
+      }
+    }
+    return groups;
+  }, [audioAlbums]);
+
+  const loadTracksForAlbum = async (album: ChiptuneAlbum) => {
+    setSelectedAudioAlbum(album);
+    setAudioTracks([]);
     setAudioError(null);
+    setLoadingAudio(true);
     try {
-      const searchRes = await fetch(
-        `/api/chiptunes/search?q=${encodeURIComponent(game.name)}`
+      const tracksRes = await fetch(
+        `/api/chiptunes/tracks/${encodeURIComponent(album.identifier)}`
       );
-      const searchData = (await searchRes.json()) as {albums?: ChiptuneAlbum[]; error?: string};
-      if (!searchRes.ok || !searchData.albums || searchData.albums.length === 0) {
-        setAudioError('Aucune bande-son trouvée dans l’archive pour ce titre.');
+      const ct = tracksRes.headers.get('content-type') || '';
+      if (!ct.includes('application/json')) {
+        setAudioError('Le lecteur audio requiert le serveur local Node.');
         return;
       }
-      const firstAlbum = searchData.albums[0];
-      setAudioAlbumTitle(firstAlbum.title);
-      const tracksRes = await fetch(
-        `/api/chiptunes/tracks/${encodeURIComponent(firstAlbum.identifier)}`
-      );
       const tracksData = (await tracksRes.json()) as {tracks?: ChiptuneTrack[]; error?: string};
       if (!tracksRes.ok || !tracksData.tracks || tracksData.tracks.length === 0) {
         setAudioError('Aucune piste audio lisible dans cet album.');
         return;
       }
       setAudioTracks(tracksData.tracks);
+    } catch {
+      setAudioError('Impossible de charger les pistes de cet album.');
+    } finally {
+      setLoadingAudio(false);
+    }
+  };
+
+  const loadGameSoundtrack = async () => {
+    setMediaMode('audio');
+    if (audioAlbums.length > 0 || loadingAudio) return;
+    setLoadingAudio(true);
+    setAudioError(null);
+    try {
+      const params = new URLSearchParams({
+        q: game.name,
+        system: game.system,
+        systemName: game.systemName,
+      });
+      const searchRes = await fetch(`/api/chiptunes/search?${params.toString()}`);
+      const ct = searchRes.headers.get('content-type') || '';
+      if (!ct.includes('application/json')) {
+        setAudioError(
+          'Les archives musicales nécessitent le serveur Node (indisponible en mode GitHub Pages seul).'
+        );
+        return;
+      }
+      const searchData = (await searchRes.json()) as {albums?: ChiptuneAlbum[]; error?: string};
+      if (!searchRes.ok || !searchData.albums || searchData.albums.length === 0) {
+        setAudioError('Aucune bande-son trouvée sur Zophar, VGMRips, chiptune.app ou Archive.org.');
+        return;
+      }
+      setAudioAlbums(searchData.albums);
+      await loadTracksForAlbum(searchData.albums[0]);
     } catch {
       setAudioError('Archives RetroTunes injoignables.');
     } finally {
@@ -139,6 +196,13 @@ export const GameDetailView: React.FC<GameDetailViewProps> = ({
           })),
         }),
       });
+      const ct = res.headers.get('content-type') || '';
+      if (!ct.includes('application/json')) {
+        setDossierError(
+          "La génération d'éléments historiques par IA nécessite le serveur Node (avec clé Gemini configurée)."
+        );
+        return;
+      }
       const data = (await res.json()) as {dossier?: HistoricalDossier; error?: string};
       if (!res.ok || !data.dossier) {
         setDossierError(data.error || "Impossible de consulter l'historien pour ce jeu.");
@@ -147,7 +211,7 @@ export const GameDetailView: React.FC<GameDetailViewProps> = ({
       setDossier(data.dossier);
       await onDossierLoaded(data.dossier);
     } catch {
-      setDossierError('Connexion requise pour générer un nouveau dossier.');
+      setDossierError('Connexion au serveur requise pour générer un nouveau dossier.');
     } finally {
       setLoadingDossier(false);
     }
@@ -280,29 +344,123 @@ export const GameDetailView: React.FC<GameDetailViewProps> = ({
                 </div>
               )
             ) : mediaMode === 'audio' ? (
-              <div className="aspect-[4/3] flex flex-col bg-[#070B14]">
-                <div className="flex items-center justify-between border-b border-[#94A3C4]/12 px-3 py-2 text-xs">
-                  <span className="font-medium text-[#EEF2FA] truncate">
-                    {audioAlbumTitle || `RetroTunes · ${game.name}`}
-                  </span>
-                  {audioTracks.length > 0 && onPlayTrackList && (
-                    <button
-                      type="button"
-                      onClick={() => onPlayTrackList(audioTracks, 0)}
-                      className="text-[11px] font-semibold text-[#5EA2F8] shrink-0"
-                    >
-                      Tout lire
-                    </button>
-                  )}
+              <div className="min-h-[300px] max-h-[520px] flex flex-col bg-[#070B14]">
+                <div className="flex items-center justify-between gap-2 border-b border-[#34D399]/20 bg-[#0E1628] px-3 py-2 text-xs">
+                  <div className="min-w-0 flex-1">
+                    <div className="font-medium text-[#EEF2FA] truncate">
+                      {selectedAudioAlbum?.title || `Musiques · ${game.name}`}
+                    </div>
+                    <div className="text-[10px] text-[#34D399] truncate">
+                      {audioAlbums.length > 0
+                        ? `${audioAlbums.length} source(s) · ${audioMachineGroups.length} machine(s) · priorité ${game.systemName}`
+                        : `Recherche multi-sites (${game.systemName} prioritaire)`}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {selectedAudioAlbum && (
+                      <a
+                        href={selectedAudioAlbum.sourceUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        title="Ouvrir la source"
+                        className="flex h-7 w-7 items-center justify-center rounded-md border border-[#94A3C4]/20 text-[#94A3C4] hover:text-[#34D399]"
+                      >
+                        <ExternalLink className="h-3.5 w-3.5" />
+                      </a>
+                    )}
+                    {audioTracks.length > 0 && onPlayTrackList && (
+                      <button
+                        type="button"
+                        onClick={() => onPlayTrackList(audioTracks, 0)}
+                        className="min-h-[28px] rounded-md bg-[#34D399] px-2.5 text-[11px] font-semibold text-[#060B16]"
+                      >
+                        Tout lire
+                      </button>
+                    )}
+                  </div>
                 </div>
-                <div className="flex-1 overflow-y-auto divide-y divide-[#94A3C4]/10">
+
+                {/* All Referenced Sources Classified by Machine (Priority on Game's Machine) */}
+                {audioMachineGroups.length > 0 && (
+                  <div className="max-h-[195px] overflow-y-auto border-b border-[#94A3C4]/15 bg-[#0B1120] p-2 space-y-2">
+                    {audioMachineGroups.map((group) => (
+                      <div key={`${group.isPriority ? 'p' : 'o'}-${group.machine}`} className="space-y-1">
+                        <div className="flex items-center justify-between gap-2 px-1">
+                          <span
+                            className={`text-[10px] font-semibold uppercase tracking-wide ${
+                              group.isPriority ? 'text-[#34D399]' : 'text-[#94A3C4]'
+                            }`}
+                          >
+                            {group.isPriority ? `★ ${group.machine} (Machine du jeu)` : group.machine}
+                          </span>
+                          <span className="font-mono-tabular text-[10px] text-[#94A3C4]/70">
+                            {group.albums.length}
+                          </span>
+                        </div>
+                        <div className="space-y-1">
+                          {group.albums.map((alb) => {
+                            const isSelected = selectedAudioAlbum?.identifier === alb.identifier;
+                            const badgeColor =
+                              alb.provider === 'zophar.net'
+                                ? 'border-[#FBBF24]/40 bg-[#FBBF24]/15 text-[#FBBF24]'
+                                : alb.provider === 'vgmrips'
+                                  ? 'border-[#34D399]/40 bg-[#34D399]/15 text-[#34D399]'
+                                  : alb.provider === 'chiptune.app'
+                                    ? 'border-[#5EA2F8]/40 bg-[#5EA2F8]/15 text-[#5EA2F8]'
+                                    : 'border-[#A78BFA]/40 bg-[#A78BFA]/15 text-[#A78BFA]';
+                            const badgeText =
+                              alb.provider === 'zophar.net'
+                                ? 'Zophar'
+                                : alb.provider === 'vgmrips'
+                                  ? 'VGMRips'
+                                  : alb.provider === 'chiptune.app'
+                                    ? 'chiptune.app'
+                                    : 'Archive';
+                            return (
+                              <button
+                                key={alb.identifier}
+                                type="button"
+                                onClick={() => void loadTracksForAlbum(alb)}
+                                className={`flex w-full items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-left transition-colors ${
+                                  isSelected
+                                    ? 'border-[#34D399] bg-[#15213B] text-[#EEF2FA]'
+                                    : group.isPriority
+                                      ? 'border-[#34D399]/25 bg-[#0E1628] text-[#EEF2FA] hover:border-[#34D399]/60'
+                                      : 'border-[#94A3C4]/12 bg-[#0E1628]/80 text-[#94A3C4] hover:text-[#EEF2FA]'
+                                }`}
+                              >
+                                <span className="text-[11px] font-medium truncate flex-1">
+                                  {alb.title}
+                                </span>
+                                <span className="flex items-center gap-1.5 shrink-0">
+                                  {typeof alb.trackCount === 'number' && (
+                                    <span className="font-mono-tabular text-[10px] text-[#94A3C4]">
+                                      {alb.trackCount}p
+                                    </span>
+                                  )}
+                                  <span
+                                    className={`rounded border px-1.5 py-0.5 text-[9px] font-semibold ${badgeColor}`}
+                                  >
+                                    {badgeText}
+                                  </span>
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <div className="flex-1 overflow-y-auto divide-y divide-[#94A3C4]/10 min-h-[140px]">
                   {loadingAudio ? (
-                    <div className="flex h-full items-center justify-center gap-2 text-xs text-[#94A3C4]">
-                      <RefreshCw className="h-4 w-4 animate-spin text-[#5EA2F8]" />
-                      <span>Recherche de la bande-son…</span>
+                    <div className="flex h-full min-h-[130px] items-center justify-center gap-2 text-xs text-[#94A3C4]">
+                      <RefreshCw className="h-4 w-4 animate-spin text-[#34D399]" />
+                      <span>Chargement des sources & pistes…</span>
                     </div>
                   ) : audioError ? (
-                    <div className="flex h-full items-center justify-center p-4 text-center text-xs text-[#94A3C4]">
+                    <div className="flex h-full min-h-[130px] items-center justify-center p-4 text-center text-xs text-[#94A3C4]">
                       {audioError}
                     </div>
                   ) : (
@@ -320,15 +478,20 @@ export const GameDetailView: React.FC<GameDetailViewProps> = ({
                             }
                           }}
                           className={`flex min-h-[38px] w-full items-center gap-2 px-3 py-1.5 text-left text-xs ${
-                            isCurrent ? 'bg-[#15213B] text-[#5EA2F8]' : 'text-[#EEF2FA] hover:bg-[#0E1628]'
+                            isCurrent ? 'bg-[#15213B] text-[#34D399]' : 'text-[#EEF2FA] hover:bg-[#0E1628]'
                           }`}
                         >
                           {isCurrent && isPlayingAudio ? (
-                            <Pause className="h-3.5 w-3.5 shrink-0 text-[#5EA2F8]" />
+                            <Pause className="h-3.5 w-3.5 shrink-0 text-[#34D399]" />
                           ) : (
-                            <Play className="h-3.5 w-3.5 shrink-0 text-[#5EA2F8]" />
+                            <Play className="h-3.5 w-3.5 shrink-0 text-[#34D399]" />
                           )}
                           <span className="truncate flex-1">{t.title}</span>
+                          {t.format && (
+                            <span className="font-mono-tabular text-[10px] text-[#94A3C4] shrink-0">
+                              {t.format}
+                            </span>
+                          )}
                         </button>
                       );
                     })
@@ -346,7 +509,7 @@ export const GameDetailView: React.FC<GameDetailViewProps> = ({
               onClick={() => setMediaMode('image')}
               className={`min-h-[38px] flex items-center justify-center gap-1 rounded-lg border text-xs ${
                 mediaMode === 'image'
-                  ? 'border-[#5EA2F8] bg-[#5EA2F8]/15 text-[#5EA2F8]'
+                  ? 'border-[#38BDF8] bg-[#38BDF8]/15 text-[#38BDF8]'
                   : 'border-[#94A3C4]/15 bg-[#0E1628] text-[#94A3C4]'
               }`}
             >
@@ -359,7 +522,7 @@ export const GameDetailView: React.FC<GameDetailViewProps> = ({
               onClick={() => setMediaMode('video')}
               className={`min-h-[38px] flex items-center justify-center gap-1 rounded-lg border text-xs disabled:opacity-40 ${
                 mediaMode === 'video'
-                  ? 'border-[#5EA2F8] bg-[#5EA2F8]/15 text-[#5EA2F8]'
+                  ? 'border-[#A78BFA] bg-[#A78BFA]/15 text-[#A78BFA]'
                   : 'border-[#94A3C4]/15 bg-[#0E1628] text-[#94A3C4]'
               }`}
             >
@@ -372,7 +535,7 @@ export const GameDetailView: React.FC<GameDetailViewProps> = ({
               onClick={() => setMediaMode('manual')}
               className={`min-h-[38px] flex items-center justify-center gap-1 rounded-lg border text-xs disabled:opacity-40 ${
                 mediaMode === 'manual'
-                  ? 'border-[#5EA2F8] bg-[#5EA2F8]/15 text-[#5EA2F8]'
+                  ? 'border-[#FBBF24] bg-[#FBBF24]/15 text-[#FBBF24]'
                   : 'border-[#94A3C4]/15 bg-[#0E1628] text-[#94A3C4]'
               }`}
             >
@@ -384,7 +547,7 @@ export const GameDetailView: React.FC<GameDetailViewProps> = ({
               onClick={loadGameSoundtrack}
               className={`min-h-[38px] flex items-center justify-center gap-1 rounded-lg border text-xs ${
                 mediaMode === 'audio'
-                  ? 'border-[#5EA2F8] bg-[#5EA2F8]/15 text-[#5EA2F8]'
+                  ? 'border-[#34D399] bg-[#34D399]/15 text-[#34D399]'
                   : 'border-[#94A3C4]/15 bg-[#0E1628] text-[#94A3C4]'
               }`}
             >

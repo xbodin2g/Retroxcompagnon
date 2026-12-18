@@ -2592,11 +2592,81 @@ Utilise exclusivement les gameId et gameName exacts de la liste fournie.`;
     }
   });
 
+  function extractArchiveMachineHint(title: string): string {
+    const t = title.toLowerCase();
+    if (/\bx68000\b/.test(t)) return 'Sharp X68000';
+    if (/\bsnes\b|super nintendo|super famicom|\bspc\b/.test(t)) return 'Super Nintendo';
+    if (/\bmega\s*drive\b|\bgenesis\b/.test(t)) return 'Sega Mega Drive';
+    if (/\bnes\b|famicom|\bnsf\b/.test(t)) return 'Nintendo NES';
+    if (/\barcade\b|\bmame\b|\bcps[-\s]?[123]\b/.test(t)) return 'Arcade';
+    if (/\bneo\s*geo\b|\bmvs\b|\baes\b/.test(t)) return 'SNK Neo Geo';
+    if (/\bgame\s*boy\s*advance\b|\bgba\b/.test(t)) return 'Game Boy Advance';
+    if (/\bgame\s*boy\b|\bgbc\b/.test(t)) return 'Game Boy';
+    if (/\bplaystation\s*2\b|\bps2\b/.test(t)) return 'PlayStation 2';
+    if (/\bplaystation\b|\bpsx\b|\bps1\b/.test(t)) return 'PlayStation';
+    if (/\bn64\b|nintendo\s*64/.test(t)) return 'Nintendo 64';
+    if (/\bpc[-\s]?engine\b|turbografx/.test(t)) return 'PC Engine';
+    if (/\bpc[-\s]?98\b/.test(t)) return 'NEC PC-98';
+    if (/\bamiga\b/.test(t)) return 'Commodore Amiga';
+    if (/\bc64\b|commodore\s*64/.test(t)) return 'Commodore 64';
+    if (/\bdreamcast\b/.test(t)) return 'Dreamcast';
+    if (/\bsaturn\b/.test(t)) return 'Sega Saturn';
+    if (/\bmsx\b/.test(t)) return 'MSX';
+    return 'OST / Multi-machines';
+  }
+
+  function buildMachineMatcher(system: string, systemName: string): (machine: string) => boolean {
+    const raw = `${system} ${systemName}`.toLowerCase();
+    const groups: Array<{test: RegExp; match: RegExp}> = [
+      {test: /\bsnes\b|\bsfc\b|super\s*nintendo|super\s*famicom/, match: /snes|super\s*nintendo|super\s*famicom|\bspc\b|\bsfc\b/i},
+      {test: /\bnes\b|nintendo\s*entertainment|famicom/, match: /\bnes\b|nintendo\s*\(nsfe\)|nintendo\s*nes|famicom|\bnsf\b/i},
+      {test: /megadrive|mega\s*drive|genesis/, match: /genesis|mega\s*drive|megadrive/i},
+      {test: /mastersystem|master\s*system|\bsms\b/, match: /master\s*system|\bsms\b/i},
+      {test: /gamegear|game\s*gear/, match: /game\s*gear/i},
+      {test: /\bgbc\b|game\s*boy\s*color/, match: /game\s*boy\s*color|game\s*boy|gameboy|\bgbs\b/i},
+      {test: /\bgba\b|game\s*boy\s*advance/, match: /game\s*boy\s*advance|\bgba\b|\bgsf\b/i},
+      {test: /\bgb\b|game\s*boy/, match: /game\s*boy|gameboy|\bgbs\b/i},
+      {test: /\bn64\b|nintendo\s*64/, match: /nintendo\s*64|\bn64\b|\busf\b/i},
+      {test: /\bnds\b|nintendo\s*ds/, match: /nintendo\s*ds|\bnds\b|\b2sf\b/i},
+      {test: /x68000/, match: /x68000/i},
+      {test: /pc98|pc-98/, match: /pc[-\s]?98/i},
+      {test: /pcengine|pc\s*engine|turbografx/, match: /pc[-\s]?engine|turbografx|\bhes\b/i},
+      {test: /neogeo|neo\s*geo/, match: /neo\s*geo|arcade/i},
+      {test: /mame|fbneo|arcade|cps1|cps2|cps3|naomi|atomiswave|model2|model3|daphne|hbmame/, match: /arcade|mame|cps|neo\s*geo|naomi|sega\s*system|konami/i},
+      {test: /\bpsx\b|\bps1\b|playstation(?!\s*2)/, match: /playstation(?!\s*2)|\bps1\b|\bpsx\b|\bpsf\b/i},
+      {test: /\bps2\b|playstation\s*2/, match: /playstation\s*2|\bps2\b|\bpsf2\b/i},
+      {test: /saturn/, match: /saturn|\bssf\b/i},
+      {test: /dreamcast/, match: /dreamcast|\bdsf\b/i},
+      {test: /amiga/, match: /amiga|game\s*mods|modarchive/i},
+      {test: /c64|commodore\s*64/, match: /commodore\s*64|\bc64\b|hvsc|\bsid\b/i},
+      {test: /\bmsx\b/, match: /\bmsx\b/i},
+      {test: /\bdos\b|\bwindows\b|\bheroic\b|\bpc\b/, match: /\bpc\b|\bdos\b|adlib|mt-?32|scumm|sound\s*blaster/i},
+    ];
+
+    const matchedPatterns = groups.filter((g) => g.test.test(raw)).map((g) => g.match);
+    if (matchedPatterns.length === 0 && !raw.trim()) {
+      return () => false;
+    }
+
+    const tokens = raw
+      .replace(/[^a-z0-9]+/g, ' ')
+      .split(' ')
+      .filter((t) => t.length >= 3 && !['the', 'and', 'for', 'sega', 'nintendo', 'sony', 'nec'].includes(t));
+
+    return (machine: string) => {
+      if (!machine) return false;
+      if (matchedPatterns.some((rx) => rx.test(machine))) return true;
+      const ml = machine.toLowerCase();
+      return tokens.some((tok) => ml.includes(tok));
+    };
+  }
+
   // Unified RetroTunes Search: queries chiptune.app (incl. VGMRips) + Zophar's Domain + Internet Archive OSTs
   app.get('/api/chiptunes/search', async (req, res) => {
     try {
       const q = String(req.query.q || '').trim();
       const system = String(req.query.system || '').trim();
+      const systemName = String(req.query.systemName || '').trim();
 
       const cleanTitle = q
         .replace(/\(.*?\)|\[.*?\]/g, ' ')
@@ -2604,6 +2674,7 @@ Utilise exclusivement les gameId et gameName exacts de la liste fournie.`;
         .replace(/\s+/g, ' ')
         .trim();
 
+      const matchesPriorityMachine = buildMachineMatcher(system, systemName);
       const albums: ChiptuneAlbum[] = [];
 
       // 1. Search chiptune.app (incl. VGMRips mirror) + Zophar's Domain in parallel
@@ -2611,7 +2682,7 @@ Utilise exclusivement les gameId et gameName exacts de la liste fournie.`;
         ? fetchWithTimeout(
             `https://www.zophar.net/music/search?search=${encodeURIComponent(cleanTitle)}`,
             {headers: {'User-Agent': 'Mozilla/5.0 BatoceraArchive/1.0'}},
-            7000
+            8000
           )
             .then(async (zRes) => {
               if (!zRes.ok) return [] as ChiptuneAlbum[];
@@ -2619,7 +2690,7 @@ Utilise exclusivement les gameId et gameName exacts de la liste fournie.`;
               const foundZ: ChiptuneAlbum[] = [];
               const rowRegex = /<tr class="regularrow[^"]*">([\s\S]*?)<\/tr>/gi;
               let rm: RegExpExecArray | null;
-              while ((rm = rowRegex.exec(html)) !== null && foundZ.length < 10) {
+              while ((rm = rowRegex.exec(html)) !== null && foundZ.length < 25) {
                 const row = rm[1];
                 const linkMatch = row.match(
                   /<td class="name">\s*<a href="(\/music\/([^"/]+)\/([^"]+))">([^<]+)<\/a>/i
@@ -2627,8 +2698,11 @@ Utilise exclusivement les gameId et gameName exacts de la liste fournie.`;
                 if (!linkMatch) continue;
                 const consoleMatch = row.match(/<td class="console">([^<]*)<\/td>/i);
                 const yearMatch = row.match(/<td class="year">([^<]*)<\/td>/i);
+                const machineLabel = consoleMatch
+                  ? decodeHtml(consoleMatch[1]).trim()
+                  : linkMatch[2].toUpperCase();
                 const info = [
-                  consoleMatch ? decodeHtml(consoleMatch[1]) : linkMatch[2].toUpperCase(),
+                  machineLabel,
                   yearMatch ? decodeHtml(yearMatch[1]) : '',
                   'Zophar MP3',
                 ]
@@ -2638,6 +2712,7 @@ Utilise exclusivement les gameId et gameName exacts de la liste fournie.`;
                   identifier: `zophar:${linkMatch[2]}/${linkMatch[3]}`,
                   title: decodeHtml(linkMatch[4]),
                   creator: info,
+                  machine: machineLabel,
                   provider: 'zophar.net',
                   sourceUrl: `https://www.zophar.net${linkMatch[1]}`,
                 });
@@ -2649,9 +2724,9 @@ Utilise exclusivement les gameId et gameName exacts de la liste fournie.`;
 
       const chiptunePromise = cleanTitle
         ? fetchWithTimeout(
-            `https://chiptune.app/api/search?query=${encodeURIComponent(cleanTitle)}&limit=180`,
+            `https://chiptune.app/api/search?query=${encodeURIComponent(cleanTitle)}&limit=250`,
             {headers: {'User-Agent': 'Mozilla/5.0 BatoceraArchive/1.0'}},
-            8000
+            8500
           )
             .then(async (chipRes) => {
               if (!chipRes.ok) return [] as ChiptuneAlbum[];
@@ -2660,7 +2735,7 @@ Utilise exclusivement les gameId et gameName exacts de la liste fournie.`;
               };
               const folderCounts = new Map<
                 string,
-                {title: string; creator: string; count: number; isVgmRips: boolean}
+                {title: string; creator: string; machine: string; count: number; isVgmRips: boolean}
               >();
               for (const item of chipData.items || []) {
                 if (!item.file) continue;
@@ -2673,13 +2748,18 @@ Utilise exclusivement les gameId et gameName exacts de la liste fournie.`;
                 const folderName = parts[parts.length - 1] || folderPath;
                 const rootCollection = parts[0] || 'chiptune.app';
                 const isVgmRips = rootCollection === 'VGM Rips';
+                const machineLabel =
+                  isVgmRips && parts[1]
+                    ? parts[1]
+                    : rootCollection.replace(/\s*\(NSFE\)/i, '');
                 const existing = folderCounts.get(folderPath);
                 if (existing) {
                   existing.count += 1;
                 } else {
                   folderCounts.set(folderPath, {
                     title: folderName,
-                    creator: `${isVgmRips ? 'VGMRips' : rootCollection} (${ext.toUpperCase()})`,
+                    creator: `${machineLabel} (${ext.toUpperCase()})`,
+                    machine: machineLabel,
                     count: 1,
                     isVgmRips,
                   });
@@ -2688,11 +2768,12 @@ Utilise exclusivement les gameId et gameName exacts de la liste fournie.`;
 
               return Array.from(folderCounts.entries())
                 .sort((a, b) => b[1].count - a[1].count)
-                .slice(0, 12)
+                .slice(0, 30)
                 .map(([folderPath, info]) => ({
                   identifier: `chiptune:${folderPath}`,
                   title: info.title,
                   creator: `${info.creator} · ${info.isVgmRips ? 'VGMRips' : 'chiptune.app'}`,
+                  machine: info.machine,
                   trackCount: info.count,
                   provider: info.isVgmRips ? ('vgmrips' as const) : ('chiptune.app' as const),
                   sourceUrl: `https://chiptune.app/browse/${folderPath
@@ -2707,7 +2788,7 @@ Utilise exclusivement les gameId et gameName exacts de la liste fournie.`;
       const [chipMatches, zopharMatches] = await Promise.all([chiptunePromise, zopharPromise]);
       albums.push(...chipMatches, ...zopharMatches);
 
-      // 2. Complement / Fallback with Internet Archive OSTs (MP3/OGG)
+      // 2. Complement with Internet Archive OSTs (MP3/OGG)
       try {
         const systemHint = system ? ` AND (${system})` : '';
         const audioConstraint =
@@ -2724,7 +2805,7 @@ Utilise exclusivement les gameId et gameName exacts de la liste fournie.`;
 
         const searchUrl = `https://archive.org/advancedsearch.php?q=${encodeURIComponent(
           luceneQuery
-        )}&fl[]=identifier,title,creator,downloads&sort[]=downloads+desc&rows=10&output=json`;
+        )}&fl[]=identifier,title,creator,downloads&sort[]=downloads+desc&rows=12&output=json`;
 
         const iaRes = await fetchWithTimeout(searchUrl, undefined, 7000);
         if (iaRes.ok) {
@@ -2740,14 +2821,17 @@ Utilise exclusivement les gameId et gameName exacts de la liste fournie.`;
           };
           for (const d of data?.response?.docs || []) {
             if (!d.identifier || !d.title) continue;
+            const titleStr = String(d.title);
+            const machineLabel = extractArchiveMachineHint(titleStr);
             albums.push({
               identifier: String(d.identifier),
-              title: String(d.title),
+              title: titleStr,
               creator: Array.isArray(d.creator)
                 ? d.creator.join(', ')
                 : d.creator
                   ? String(d.creator)
                   : 'Archive.org OST',
+              machine: machineLabel,
               downloads: typeof d.downloads === 'number' ? d.downloads : undefined,
               provider: 'archive.org',
               sourceUrl: `https://archive.org/details/${encodeURIComponent(String(d.identifier))}`,
@@ -2758,7 +2842,38 @@ Utilise exclusivement les gameId et gameName exacts de la liste fournie.`;
         // ignore if Archive.org times out when primary sources already returned matches
       }
 
-      return res.json({albums});
+      const enriched = albums.map((a) => {
+        const machine = (a.machine || 'Autres machines').trim();
+        const isPriority =
+          matchesPriorityMachine(machine) || matchesPriorityMachine(a.title);
+        return {
+          ...a,
+          machine,
+          isPriorityMachine: isPriority,
+        };
+      });
+
+      const providerRank = (p?: ChiptuneAlbum['provider']): number => {
+        if (p === 'zophar.net') return 0;
+        if (p === 'vgmrips') return 1;
+        if (p === 'chiptune.app') return 2;
+        return 3;
+      };
+
+      enriched.sort((a, b) => {
+        if (Boolean(a.isPriorityMachine) !== Boolean(b.isPriorityMachine)) {
+          return a.isPriorityMachine ? -1 : 1;
+        }
+        const mCmp = (a.machine || '').localeCompare(b.machine || '', 'fr', {
+          sensitivity: 'base',
+        });
+        if (mCmp !== 0) return mCmp;
+        const pCmp = providerRank(a.provider) - providerRank(b.provider);
+        if (pCmp !== 0) return pCmp;
+        return (b.trackCount || 0) - (a.trackCount || 0);
+      });
+
+      return res.json({albums: enriched});
     } catch (err) {
       return res.status(502).json({
         error:

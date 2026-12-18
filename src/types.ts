@@ -167,6 +167,8 @@ export interface ChiptuneAlbum {
   identifier: string;
   title: string;
   creator?: string;
+  machine?: string;
+  isPriorityMachine?: boolean;
   downloads?: number;
   trackCount?: number;
   provider?: 'chiptune.app' | 'vgmrips' | 'zophar.net' | 'archive.org';
