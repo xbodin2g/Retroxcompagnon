@@ -70,15 +70,31 @@ export const QuizView: React.FC<QuizViewProps> = ({
     setGenerating(true);
     setError(null);
     try {
+      const sampled = [...games]
+        .sort(() => Math.random() - 0.5)
+        .slice(0, 35)
+        .map((g) => ({
+          id: g.id,
+          name: g.name,
+          systemName: g.systemName,
+          releaseYear: g.releaseYear,
+          developer: g.developer,
+          genre: g.genre,
+        }));
       const res = await fetch(apiUrl('/api/history/quiz'), {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({
-          games,
+          games: sampled,
           theme: selectedTheme === QUIZ_THEMES[0] ? undefined : selectedTheme,
           count: 6,
         }),
       });
+      const ct = res.headers.get('content-type') || '';
+      if (!ct.includes('application/json')) {
+        setError(`Réponse inattendue du serveur (HTTP ${res.status}). Vérifiez le relais Node.`);
+        return;
+      }
       const data = (await res.json()) as {questions?: QuizQuestion[]; error?: string};
       if (!res.ok || !data.questions || data.questions.length === 0) {
         setError(data.error || 'Impossible de générer un nouveau quiz.');

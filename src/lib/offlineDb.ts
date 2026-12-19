@@ -157,6 +157,18 @@ export async function saveDossierToDb(dossier: HistoricalDossier): Promise<void>
   await txPromise(STORE_DOSSIERS, 'readwrite', (s) => s.put(dossier));
 }
 
+export async function deleteDossierFromDb(gameId: string): Promise<void> {
+  await txPromise(STORE_DOSSIERS, 'readwrite', (s) => s.delete(gameId));
+}
+
+export async function loadDossierArchiveFromDb(): Promise<HistoricalDossier[]> {
+  return loadMetaValue<HistoricalDossier[]>('dossier_archive', []);
+}
+
+export async function saveDossierArchiveToDb(archive: HistoricalDossier[]): Promise<void> {
+  await saveMetaValue('dossier_archive', archive);
+}
+
 export async function saveAllDossiersToDb(
   dossiers: Record<string, HistoricalDossier>
 ): Promise<void> {
@@ -215,6 +227,10 @@ export async function saveComparisonToDb(comparison: HistoricalComparison): Prom
   await txPromise(STORE_COMPARISONS, 'readwrite', (s) =>
     s.put({...comparison, pairKey: makePairKey(comparison.gameAId, comparison.gameBId)})
   );
+}
+
+export async function deleteComparisonFromDb(gameAId: string, gameBId: string): Promise<void> {
+  await txPromise(STORE_COMPARISONS, 'readwrite', (s) => s.delete(makePairKey(gameAId, gameBId)));
 }
 
 export async function saveAllComparisonsToDb(

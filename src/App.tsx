@@ -42,11 +42,14 @@ import {isPrivateLanUrl, type DirectoryPickerHandle} from './lib/localDirectoryP
 import {
   DEFAULT_CONNECTION_CONFIG,
   DEFAULT_QUIZ_STATS,
+  deleteComparisonFromDb,
+  deleteDossierFromDb,
   loadAllComparisonsFromDb,
   loadAllDossiersFromDb,
   loadCachedAnecdotes,
   loadComparisonFromDb,
   loadDirectoryHandle,
+  loadDossierArchiveFromDb,
   loadExhibitionsFromDb,
   loadGamesFromDb,
   loadMetaValue,
@@ -54,6 +57,7 @@ import {
   saveAllDossiersToDb,
   saveCachedAnecdotes,
   saveComparisonToDb,
+  saveDossierArchiveToDb,
   saveDossierToDb,
   saveExhibitionsToDb,
   saveGamesToDb,
@@ -179,8 +183,12 @@ export default function App() {
   const [selectedGameId, setSelectedGameId] = useState<string | null>(null);
   const [games, setGames] = useState<GameRecord[]>(DEMO_GAMES);
   const [dossiers, setDossiers] = useState<Record<string, HistoricalDossier>>(DEMO_DOSSIERS);
+  const [dossierArchive, setDossierArchive] = useState<HistoricalDossier[]>(
+    Object.values(DEMO_DOSSIERS)
+  );
   const [exhibitions, setExhibitions] = useState<CuratedExhibition[]>(DEMO_EXHIBITIONS);
   const [cachedAnecdotes, setCachedAnecdotes] = useState<AnecdoteEntry[]>([]);
+  const [comparisons, setComparisons] = useState<HistoricalComparison[]>([]);
   const [comparisonCount, setComparisonCount] = useState(0);
   const [connectionConfig, setConnectionConfig] = useState<BatoceraConnectionConfig>(
     DEFAULT_CONNECTION_CONFIG
@@ -221,6 +229,7 @@ export default function App() {
       const [
         storedGames,
         storedDossiers,
+        storedDossierArchive,
         storedComparisons,
         storedExhibitions,
         storedAnecdotes,
@@ -233,6 +242,7 @@ export default function App() {
       ] = await Promise.all([
         loadGamesFromDb(),
         loadAllDossiersFromDb(),
+        loadDossierArchiveFromDb(),
         loadAllComparisonsFromDb(),
         loadExhibitionsFromDb(),
         loadCachedAnecdotes(),
@@ -260,10 +270,68 @@ export default function App() {
             serverState.games.some((g) => g.source !== 'demo'))
       );
 
+      const dossierKey = (d: HistoricalDossier) =>
+        d.dossierId || `${d.gameId}::${d.generatedAt || ''}`;
+      const mergeDossierLists = (...lists: HistoricalDossier[][]) => {
+        const seen = new Set<string>();
+        const out: HistoricalDossier[] = [];
+        for (const list of lists) {
+          for (const item of list) {
+            if (!item || !item.gameId) continue;
+            const k = dossierKey(item);
+            if (seen.has(k)) continue;
+            seen.add(k);
+            out.push(item);
+          }
+        }
+        return out.sort((a, b) => (b.generatedAt || '').localeCompare(a.generatedAt || ''));
+      };
+      const mergeExhibitionsList = (base: CuratedExhibition[], extra: CuratedExhibition[]) => {
+        const seen = new Set<string>();
+        const out: CuratedExhibition[] = [];
+        for (const ex of [...extra, ...base]) {
+          if (!ex || !ex.title) continue;
+          const k = `${ex.id}::${ex.title.toLowerCase()}`;
+          if (seen.has(k)) continue;
+          seen.add(k);
+          out.push(ex);
+        }
+        return out;
+      };
+      const mergeAnecdotesList = (base: AnecdoteEntry[], extra: AnecdoteEntry[]) => {
+        const seen = new Set<string>();
+        const out: AnecdoteEntry[] = [];
+        for (const a of [...extra, ...base]) {
+          if (!a || !a.title) continue;
+          const k = `${a.gameId}::${a.title.toLowerCase()}`;
+          if (seen.has(k)) continue;
+          seen.add(k);
+          out.push(a);
+        }
+        return out;
+      };
+      const pairKeyOf = (c: HistoricalComparison) => [c.gameAId, c.gameBId].sort().join('__');
+      const mergeComparisonsList = (base: HistoricalComparison[], extra: HistoricalComparison[]) => {
+        const map = new Map<string, HistoricalComparison>();
+        for (const c of [...base, ...extra]) {
+          if (!c || !c.gameAId || !c.gameBId) continue;
+          map.set(pairKeyOf(c), c);
+        }
+        return Array.from(map.values()).sort((a, b) =>
+          (b.createdAt || '').localeCompare(a.createdAt || '')
+        );
+      };
+
       let chosenGames = storedGames;
       let chosenDossiers: Record<string, HistoricalDossier> = {...DEMO_DOSSIERS, ...storedDossiers};
+      let chosenDossierArchive = mergeDossierLists(
+        storedDossierArchive,
+        Object.values(storedDossiers),
+        Object.values(DEMO_DOSSIERS)
+      );
       let chosenExhibitions = storedExhibitions.length > 0 ? storedExhibitions : DEMO_EXHIBITIONS;
       let chosenAnecdotes = storedAnecdotes;
+      let chosenComparisons = storedComparisons;
       let chosenConfig = storedConfig;
       let chosenStats = storedStats;
       let chosenComparisonCount = storedComparisons.length;
@@ -279,11 +347,18 @@ export default function App() {
       if (bundledIsNewer && bundledJson && !serverHasRealSync) {
         chosenGames = cleanAndDeduplicateGames(bundledJson.games);
         chosenDossiers = {...DEMO_DOSSIERS, ...(bundledJson.dossiers || {}), ...storedDossiers};
+        chosenDossierArchive = mergeDossierLists(
+          storedDossierArchive,
+          Array.isArray(bundledJson.dossierArchive) ? bundledJson.dossierArchive : [],
+          Object.values(bundledJson.dossiers || {}),
+          Object.values(storedDossiers),
+          Object.values(DEMO_DOSSIERS)
+        );
         if (Array.isArray(bundledJson.exhibitions) && bundledJson.exhibitions.length > 0) {
-          chosenExhibitions = bundledJson.exhibitions;
+          chosenExhibitions = mergeExhibitionsList(chosenExhibitions, bundledJson.exhibitions);
         }
         if (Array.isArray(bundledJson.anecdotes) && bundledJson.anecdotes.length > 0) {
-          chosenAnecdotes = bundledJson.anecdotes;
+          chosenAnecdotes = mergeAnecdotesList(chosenAnecdotes, bundledJson.anecdotes);
         }
         if (bundledJson.quizStats) {
           chosenStats = bundledJson.quizStats;
@@ -300,12 +375,14 @@ export default function App() {
         const bundledComparisons = Array.isArray(bundledJson.comparisons)
           ? bundledJson.comparisons
           : [];
-        chosenComparisonCount = Math.max(chosenComparisonCount, bundledComparisons.length);
+        chosenComparisons = mergeComparisonsList(storedComparisons, bundledComparisons);
+        chosenComparisonCount = chosenComparisons.length;
 
         await Promise.all([
           saveGamesToDb(chosenGames),
-          saveAllDossiersToDb(bundledJson.dossiers || {}),
-          saveAllComparisonsToDb(bundledComparisons),
+          saveAllDossiersToDb(chosenDossiers),
+          saveDossierArchiveToDb(chosenDossierArchive),
+          saveAllComparisonsToDb(chosenComparisons),
           saveExhibitionsToDb(chosenExhibitions),
           saveCachedAnecdotes(chosenAnecdotes),
           saveMetaValue('connection_config', chosenConfig),
@@ -332,6 +409,7 @@ export default function App() {
         for (const d of Object.values(DEMO_DOSSIERS)) {
           await saveDossierToDb(d);
         }
+        await saveDossierArchiveToDb(chosenDossierArchive);
         await saveExhibitionsToDb(DEMO_EXHIBITIONS);
       } else {
         const cleaned = cleanAndDeduplicateGames(chosenGames);
@@ -346,8 +424,10 @@ export default function App() {
 
       setGames(chosenGames);
       setDossiers(chosenDossiers);
+      setDossierArchive(chosenDossierArchive);
       setExhibitions(chosenExhibitions);
       setCachedAnecdotes(chosenAnecdotes);
+      setComparisons(chosenComparisons);
       setComparisonCount(chosenComparisonCount);
       setConnectionConfig(chosenConfig);
       setGlobalBatoceraServerUrl(chosenConfig.serverUrl || '');
@@ -587,8 +667,38 @@ export default function App() {
   };
 
   const handleDossierLoaded = async (dossier: HistoricalDossier) => {
-    setDossiers((prev) => ({...prev, [dossier.gameId]: dossier}));
-    await saveDossierToDb(dossier);
+    const stamped: HistoricalDossier = {
+      ...dossier,
+      dossierId: dossier.dossierId || `dossier-${dossier.gameId}-${Date.now()}`,
+      generatedAt: dossier.generatedAt || new Date().toISOString(),
+    };
+    setDossiers((prev) => ({...prev, [stamped.gameId]: stamped}));
+    const nextArchive = [
+      stamped,
+      ...dossierArchive.filter((d) => (d.dossierId || `${d.gameId}::${d.generatedAt}`) !== stamped.dossierId),
+    ];
+    setDossierArchive(nextArchive);
+    await Promise.all([saveDossierToDb(stamped), saveDossierArchiveToDb(nextArchive)]);
+  };
+
+  const handleDeleteDossier = async (target: HistoricalDossier) => {
+    const targetKey = target.dossierId || `${target.gameId}::${target.generatedAt}`;
+    const nextArchive = dossierArchive.filter(
+      (d) => (d.dossierId || `${d.gameId}::${d.generatedAt}`) !== targetKey
+    );
+    setDossierArchive(nextArchive);
+
+    const remainingForGame = nextArchive.filter((d) => d.gameId === target.gameId);
+    const nextDossiers = {...dossiers};
+    if (remainingForGame.length > 0) {
+      nextDossiers[target.gameId] = remainingForGame[0];
+      await saveDossierToDb(remainingForGame[0]);
+    } else {
+      delete nextDossiers[target.gameId];
+      await deleteDossierFromDb(target.gameId);
+    }
+    setDossiers(nextDossiers);
+    await saveDossierArchiveToDb(nextArchive);
   };
 
   const handleExhibitionsUpdated = async (next: CuratedExhibition[]) => {
@@ -596,7 +706,19 @@ export default function App() {
     await saveExhibitionsToDb(next);
   };
 
+  const handleDeleteExhibition = async (id: string) => {
+    const next = exhibitions.filter((e) => e.id !== id);
+    setExhibitions(next);
+    await saveExhibitionsToDb(next);
+  };
+
   const handleAnecdotesAdded = async (next: AnecdoteEntry[]) => {
+    setCachedAnecdotes(next);
+    await saveCachedAnecdotes(next);
+  };
+
+  const handleDeleteAnecdote = async (id: string) => {
+    const next = cachedAnecdotes.filter((a) => a.id !== id);
     setCachedAnecdotes(next);
     await saveCachedAnecdotes(next);
   };
@@ -613,39 +735,102 @@ export default function App() {
   }, []);
 
   const handleSaveComparison = useCallback(async (comparison: HistoricalComparison) => {
-    await saveComparisonToDb(comparison);
+    const stamped: HistoricalComparison = {
+      ...comparison,
+      createdAt: comparison.createdAt || new Date().toISOString(),
+    };
+    await saveComparisonToDb(stamped);
     const all = await loadAllComparisonsFromDb();
+    all.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+    setComparisons(all);
+    setComparisonCount(all.length);
+  }, []);
+
+  const handleDeleteComparison = useCallback(async (gameAId: string, gameBId: string) => {
+    await deleteComparisonFromDb(gameAId, gameBId);
+    const all = await loadAllComparisonsFromDb();
+    all.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+    setComparisons(all);
     setComparisonCount(all.length);
   }, []);
 
   const handleBuildArchiveSnapshot = useCallback(async (): Promise<ArchiveSnapshot> => {
-    const comparisons = await loadAllComparisonsFromDb();
+    const allComparisons = await loadAllComparisonsFromDb();
     return {
       format: 'batocera-archive-json',
       version: 1,
       exportedAt: new Date().toISOString(),
       games: cleanAndDeduplicateGames(games),
       dossiers,
-      comparisons,
+      dossierArchive,
+      comparisons: allComparisons,
       exhibitions,
       anecdotes: cachedAnecdotes,
       quizStats,
       connectionConfig: sanitizeConfigForGitHub(connectionConfig),
     };
-  }, [games, dossiers, exhibitions, cachedAnecdotes, quizStats, connectionConfig]);
+  }, [games, dossiers, dossierArchive, exhibitions, cachedAnecdotes, quizStats, connectionConfig]);
 
   const handleImportArchiveSnapshot = useCallback(
     async (snapshot: ArchiveSnapshot) => {
       const cleanedGames = cleanAndDeduplicateGames(snapshot.games || []);
-      const nextDossiers = {...DEMO_DOSSIERS, ...(snapshot.dossiers || {})};
-      const nextComparisons = Array.isArray(snapshot.comparisons) ? snapshot.comparisons : [];
-      const nextExhibitions =
-        Array.isArray(snapshot.exhibitions) && snapshot.exhibitions.length > 0
-          ? snapshot.exhibitions
-          : exhibitions;
-      const nextAnecdotes = Array.isArray(snapshot.anecdotes)
-        ? snapshot.anecdotes
-        : cachedAnecdotes;
+      // Non-destructive merge of all generated history items
+      const nextDossiers = {...DEMO_DOSSIERS, ...dossiers, ...(snapshot.dossiers || {})};
+      const seenDossiers = new Set<string>();
+      const nextDossierArchive: HistoricalDossier[] = [];
+      for (const d of [
+        ...(Array.isArray(snapshot.dossierArchive) ? snapshot.dossierArchive : []),
+        ...Object.values(snapshot.dossiers || {}),
+        ...dossierArchive,
+        ...Object.values(dossiers),
+      ]) {
+        if (!d || !d.gameId) continue;
+        const k = d.dossierId || `${d.gameId}::${d.generatedAt || ''}`;
+        if (seenDossiers.has(k)) continue;
+        seenDossiers.add(k);
+        nextDossierArchive.push(d);
+      }
+      nextDossierArchive.sort((a, b) => (b.generatedAt || '').localeCompare(a.generatedAt || ''));
+
+      const existingComparisons = await loadAllComparisonsFromDb();
+      const compMap = new Map<string, HistoricalComparison>();
+      for (const c of [
+        ...existingComparisons,
+        ...(Array.isArray(snapshot.comparisons) ? snapshot.comparisons : []),
+      ]) {
+        if (!c || !c.gameAId || !c.gameBId) continue;
+        compMap.set([c.gameAId, c.gameBId].sort().join('__'), c);
+      }
+      const nextComparisons = Array.from(compMap.values()).sort((a, b) =>
+        (b.createdAt || '').localeCompare(a.createdAt || '')
+      );
+
+      const seenEx = new Set<string>();
+      const nextExhibitions: CuratedExhibition[] = [];
+      for (const ex of [
+        ...(Array.isArray(snapshot.exhibitions) ? snapshot.exhibitions : []),
+        ...exhibitions,
+      ]) {
+        if (!ex || !ex.title) continue;
+        const k = `${ex.id}::${ex.title.toLowerCase()}`;
+        if (seenEx.has(k)) continue;
+        seenEx.add(k);
+        nextExhibitions.push(ex);
+      }
+
+      const seenAn = new Set<string>();
+      const nextAnecdotes: AnecdoteEntry[] = [];
+      for (const a of [
+        ...(Array.isArray(snapshot.anecdotes) ? snapshot.anecdotes : []),
+        ...cachedAnecdotes,
+      ]) {
+        if (!a || !a.title) continue;
+        const k = `${a.gameId}::${a.title.toLowerCase()}`;
+        if (seenAn.has(k)) continue;
+        seenAn.add(k);
+        nextAnecdotes.push(a);
+      }
+
       const nextStats = snapshot.quizStats || quizStats;
       const nextConfig: BatoceraConnectionConfig = {
         serverUrl: snapshot.connectionConfig?.serverUrl || connectionConfig.serverUrl || '',
@@ -663,8 +848,10 @@ export default function App() {
 
       setGames(cleanedGames);
       setDossiers(nextDossiers);
+      setDossierArchive(nextDossierArchive);
       setExhibitions(nextExhibitions);
       setCachedAnecdotes(nextAnecdotes);
+      setComparisons(nextComparisons);
       setComparisonCount(nextComparisons.length);
       setQuizStats(nextStats);
       setConnectionConfig(nextConfig);
@@ -673,7 +860,8 @@ export default function App() {
 
       await Promise.all([
         saveGamesToDb(cleanedGames),
-        saveAllDossiersToDb(snapshot.dossiers || {}),
+        saveAllDossiersToDb(nextDossiers),
+        saveDossierArchiveToDb(nextDossierArchive),
         saveAllComparisonsToDb(nextComparisons),
         saveExhibitionsToDb(nextExhibitions),
         saveCachedAnecdotes(nextAnecdotes),
@@ -685,7 +873,7 @@ export default function App() {
         pushServerLibraryState(cleanedGames, nextConfig, nextStats),
       ]);
     },
-    [exhibitions, cachedAnecdotes, quizStats, connectionConfig]
+    [dossiers, dossierArchive, exhibitions, cachedAnecdotes, quizStats, connectionConfig]
   );
 
   const handleRecordQuizAnswer = async (question: QuizQuestion, isCorrect: boolean) => {
@@ -831,6 +1019,7 @@ export default function App() {
                 game={selectedGame}
                 allGames={games}
                 cachedDossier={dossiers[selectedGame.id]}
+                archivedDossiers={dossierArchive.filter((d) => d.gameId === selectedGame.id)}
                 connectionConfig={connectionConfig}
                 activeTrack={activeTrack}
                 isPlayingAudio={isPlaying}
@@ -841,6 +1030,7 @@ export default function App() {
                 onSelectGame={handleSelectGame}
                 onUpdateGame={handleUpdateGame}
                 onDossierLoaded={handleDossierLoaded}
+                onDeleteDossier={handleDeleteDossier}
                 onCompareWith={handleCompareWith}
               />
             )}
@@ -877,13 +1067,16 @@ export default function App() {
                   onSelectGame={handleSelectGame}
                   onComparePair={(a, b, axis) => handleCompareWith(a, b, axis)}
                   onExhibitionsUpdated={handleExhibitionsUpdated}
+                  onDeleteExhibition={handleDeleteExhibition}
                 />
               ) : section === 'comparator' ? (
                 <ComparatorView
                   games={games}
                   initialPair={compareSeed}
+                  archivedComparisons={comparisons}
                   getCachedComparison={getCachedComparison}
                   onSaveComparison={handleSaveComparison}
+                  onDeleteComparison={handleDeleteComparison}
                   onSelectGame={handleSelectGame}
                 />
               ) : section === 'anecdotes' ? (
@@ -892,6 +1085,7 @@ export default function App() {
                   dossiers={dossiers}
                   cachedAnecdotes={cachedAnecdotes}
                   onAnecdotesAdded={handleAnecdotesAdded}
+                  onDeleteAnecdote={handleDeleteAnecdote}
                   onSelectGame={handleSelectGame}
                 />
               ) : (
@@ -1067,7 +1261,7 @@ export default function App() {
         onClose={() => setConnectSheetOpen(false)}
         config={connectionConfig}
         currentGameCount={games.length}
-        dossierCount={Object.keys(dossiers).length}
+        dossierCount={dossierArchive.length || Object.keys(dossiers).length}
         comparisonCount={comparisonCount}
         anecdoteCount={totalAnecdoteCount}
         sampleMediaUrl={(() => {

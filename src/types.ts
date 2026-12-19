@@ -70,9 +70,13 @@ export interface AnecdoteEntry {
   title: string;
   detail: string;
   category: string;
+  topic?: string;
+  createdAt?: string;
 }
 
 export interface HistoricalDossier {
+  dossierId?: string;
+  focusAngle?: string;
   gameId: string;
   gameName: string;
   generatedAt: string;
@@ -122,6 +126,8 @@ export interface HistoricalComparison {
   commercialComparison: string;
   creatorsAndContext: string;
   surprisingLink: string;
+  focusAxis?: string;
+  createdAt?: string;
 }
 
 export interface CuratedExhibition {
@@ -131,6 +137,8 @@ export interface CuratedExhibition {
   axis: HistoricalAxis;
   curatorialNote: string;
   gameIds: string[];
+  topic?: string;
+  createdAt?: string;
 }
 
 export interface QuizQuestion {
@@ -204,6 +212,7 @@ export interface ArchiveSnapshot {
   exportedAt: string | null;
   games: GameRecord[];
   dossiers: Record<string, HistoricalDossier>;
+  dossierArchive?: HistoricalDossier[];
   comparisons: HistoricalComparison[];
   exhibitions: CuratedExhibition[];
   anecdotes: AnecdoteEntry[];

@@ -798,8 +798,9 @@ export const BatoceraConnectSheet: React.FC<BatoceraConnectSheetProps> = ({
       a.remove();
       URL.revokeObjectURL(url);
       const sizeMb = (blob.size / (1024 * 1024)).toFixed(2);
+      const dossierTotal = snapshot.dossierArchive?.length || Object.keys(snapshot.dossiers).length;
       setStatusMessage(
-        `archive.json exporté (${snapshot.games.length} jeux, ${Object.keys(snapshot.dossiers).length} histoires, ${snapshot.comparisons.length} parallèles · ${sizeMb} Mo, sans mot de passe FTPES).`
+        `archive.json exporté (${snapshot.games.length} jeux, ${dossierTotal} dossiers, ${snapshot.exhibitions.length} histoires, ${snapshot.anecdotes.length} anecdotes, ${snapshot.comparisons.length} parallèles · ${sizeMb} Mo, sans mot de passe FTPES).`
       );
     } catch {
       setErrorMessage('Impossible de générer le fichier archive.json.');
@@ -823,8 +824,10 @@ export const BatoceraConnectSheet: React.FC<BatoceraConnectSheetProps> = ({
         return;
       }
       await onImportArchiveSnapshot(parsed);
+      const dossierTotal =
+        parsed.dossierArchive?.length || Object.keys(parsed.dossiers || {}).length;
       setStatusMessage(
-        `Archive JSON chargée : ${parsed.games.length} jeux, ${Object.keys(parsed.dossiers || {}).length} histoires et ${(parsed.comparisons || []).length} parallèles.`
+        `Archive JSON fusionnée : ${parsed.games.length} jeux, ${dossierTotal} dossiers, ${(parsed.exhibitions || []).length} histoires, ${(parsed.anecdotes || []).length} anecdotes et ${(parsed.comparisons || []).length} parallèles.`
       );
     } catch {
       setErrorMessage('Impossible de lire ce fichier JSON.');
@@ -856,8 +859,10 @@ export const BatoceraConnectSheet: React.FC<BatoceraConnectSheetProps> = ({
         return;
       }
       await onImportArchiveSnapshot(parsed);
+      const dossierTotal =
+        parsed.dossierArchive?.length || Object.keys(parsed.dossiers || {}).length;
       setStatusMessage(
-        `Archive chargée depuis ${target} : ${parsed.games.length} jeux, ${Object.keys(parsed.dossiers || {}).length} histoires et ${(parsed.comparisons || []).length} parallèles.`
+        `Archive fusionnée depuis ${target} : ${parsed.games.length} jeux, ${dossierTotal} dossiers, ${(parsed.exhibitions || []).length} histoires, ${(parsed.anecdotes || []).length} anecdotes et ${(parsed.comparisons || []).length} parallèles.`
       );
     } catch {
       setErrorMessage(`Impossible de charger ${target}.`);

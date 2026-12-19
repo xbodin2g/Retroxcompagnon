@@ -33,7 +33,8 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
-const MODEL_NAME = 'gemini-4-hydrogen';
+const MODEL_NAME = 'gemini-helium';
+const GEMINI_TIMEOUT_MS = 45_000;
 const ARCHIVE_STATE_FILE = path.resolve(__dirname, '.data', 'archive-state.json');
 const CHIPTUNE_CACHE_DIR = '/tmp/chiptune-mp3-cache';
 const FTP_MEDIA_CACHE_DIR = '/tmp/batocera-ftp-cache';
@@ -349,12 +350,103 @@ function getGeminiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
     throw new Error(
-      'GEMINI_API_KEY manquante. Configurez votre clé dans le panneau Secrets.'
+      'GEMINI_API_KEY manquante. Configurez votre clé dans le panneau Settings > Secrets.'
     );
   }
   return new GoogleGenAI({
     apiKey,
     httpOptions: {headers: {'User-Agent': 'aistudio-build'}},
+  });
+}
+
+async function createTimedGeminiInteraction(
+  label: string,
+  params: {
+    system_instruction?: string;
+    input: string;
+    response_format?: Record<string, unknown>;
+    generation_config?: Record<string, unknown>;
+  },
+  timeoutMs = GEMINI_TIMEOUT_MS
+) {
+  const ai = getGeminiClient();
+  const started = Date.now();
+  console.log(`[gemini:${label}] start (model=${MODEL_NAME}, timeout=${timeoutMs}ms)`);
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const call = ai.interactions.create({
+      ...params,
+      model: MODEL_NAME,
+      store: false,
+      generation_config: {
+        thinking_level: 'low',
+        ...(params.generation_config || {}),
+      },
+    } as Parameters<GoogleGenAI['interactions']['create']>[0]);
+
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        const err = new Error('GEMINI_TIMEOUT');
+        reject(err);
+      }, timeoutMs);
+    });
+
+    const interaction = await Promise.race([call, timeout]);
+    console.log(`[gemini:${label}] done in ${((Date.now() - started) / 1000).toFixed(1)}s`);
+    return interaction as {output_text?: string};
+  } catch (err) {
+    console.error(
+      `[gemini:${label}] failed after ${((Date.now() - started) / 1000).toFixed(1)}s:`,
+      err instanceof Error ? err.message : String(err)
+    );
+    throw err;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function sendGeminiError(res: express.Response, err: unknown, fallbackMessage: string) {
+  const raw = err instanceof Error ? err.message : String(err || '');
+  const lower = raw.toLowerCase();
+  const statusHint = (err as {status?: number; code?: number})?.status ?? (err as {code?: number})?.code;
+
+  if (raw === 'GEMINI_TIMEOUT' || lower.includes('timeout') || lower.includes('aborted')) {
+    return res.status(504).json({
+      error:
+        'La génération a pris trop de temps (limite de 45s atteinte). Essayez avec un sujet plus ciblé et relancez.',
+    });
+  }
+  if (
+    statusHint === 429 ||
+    lower.includes('429') ||
+    lower.includes('resource_exhausted') ||
+    lower.includes('quota') ||
+    lower.includes('rate limit')
+  ) {
+    return res.status(429).json({
+      error:
+        'Quota Gemini temporairement atteint (limite de requêtes ou forfait du jour épuisé). Patientez quelques instants ou sélectionnez une clé API avec facturation activée dans Settings > Secrets.',
+    });
+  }
+  if (
+    statusHint === 403 ||
+    lower.includes('permission_denied') ||
+    lower.includes('api_key_invalid') ||
+    lower.includes('gemini_api_key manquante')
+  ) {
+    return res.status(403).json({
+      error:
+        'Clé API Gemini invalide ou non autorisée. Vérifiez la clé configurée dans Settings > Secrets.',
+    });
+  }
+  if (statusHint === 404 || lower.includes('not_found')) {
+    return res.status(404).json({
+      error: `Modèle Gemini indisponible (${MODEL_NAME}). Vérifiez votre configuration.`,
+    });
+  }
+  return res.status(502).json({
+    error: raw || fallbackMessage,
   });
 }
 
@@ -1923,8 +2015,9 @@ async function createServer() {
   // Gemini History Specialist: Complete Historical Dossier + Collection Parallels
   app.post('/api/history/dossier', async (req, res) => {
     try {
-      const {game, catalogContext} = req.body as {
+      const {game, catalogContext, focusAngle} = req.body as {
         game?: GameRecord;
+        focusAngle?: string;
         catalogContext?: Array<{
           id: string;
           name: string;
@@ -1938,7 +2031,6 @@ async function createServer() {
         return res.status(400).json({error: 'Données du jeu manquantes.'});
       }
 
-      const ai = getGeminiClient();
       const peers = (catalogContext || [])
         .filter((g) => g.id !== game.id)
         .slice(0, 45)
@@ -1948,6 +2040,11 @@ async function createServer() {
         )
         .join('\n');
 
+      const trimmedAngle = focusAngle?.trim();
+      const angleBlock = trimmedAngle
+        ? `\nOrientation / sujet prioritaire demandé par l'utilisateur : « ${trimmedAngle} ». Mets particulièrement l'accent sur cet angle tout en gardant la structure demandée.\n`
+        : '';
+
       const prompt = `Analyse historiquement ce jeu issu d'une collection Batocera :
 Jeu cible : "${game.name}"
 Système : ${game.systemName} (${game.system})
@@ -1955,28 +2052,26 @@ Année : ${game.releaseYear ?? 'inconnue'}
 Développeur : ${game.developer ?? 'inconnu'}
 Éditeur : ${game.publisher ?? 'inconnu'}
 Genre : ${game.genre ?? 'inconnu'}
-Description scrapée : ${game.desc}
-
+Description scrapée : ${(game.desc || '').slice(0, 900)}
+${angleBlock}
 Voici d'autres jeux présents dans la collection personnelle de l'utilisateur (pour établir des parallèles concrets uniquement avec ces IDs existants) :
 ${peers || '(Aucun autre jeu fourni)'}
 
-Rédige un dossier historique rigoureux, passionnant et sourcé en français couvrant :
+Rédige un dossier historique concis, rigoureux et passionnant en français couvrant :
 1. Contexte de l'époque de sortie.
 2. Créateurs clés, histoire du studio et patte artistique.
 3. Technique, évolution graphique et sonore sur ce support.
 4. Évolution du game design, prédécesseurs et héritiers.
-5. Destin commercial (succès majeur, succès d'estime, échec commercial ou culte tardif) et explication précise du pourquoi.
-6. Origine arcade vs portage console (si applicable, sinon préciser l'architecture console native et son rapport à l'arcade de l'époque).
+5. Destin commercial (succès majeur, succès d'estime, échec commercial ou culte tardif) et explication précise.
+6. Origine arcade vs portage console (ou architecture console native).
 7. Adaptations éventuelles en film, série, animé ou bande dessinée.
-8. 3 à 4 anecdotes de développement mémorables et véridiques.
-9. 3 à 5 parallèles historiques précis reliant ce jeu à d'autres titres de la liste ci-dessus (en utilisant exactement leur targetGameId et targetGameName) sur des axes variés : same_creator, same_studio, same_era, graphics_evolution, game_design_evolution, arcade_vs_console, commercial_destiny, media_adaptation.`;
+8. 3 anecdotes de développement mémorables et véridiques.
+9. 3 parallèles historiques précis reliant ce jeu à d'autres titres de la liste ci-dessus (en utilisant exactement leur targetGameId et targetGameName) sur des axes variés : same_creator, same_studio, same_era, graphics_evolution, game_design_evolution, arcade_vs_console, commercial_destiny, media_adaptation.`;
 
-      const interaction = await ai.interactions.create({
-        model: MODEL_NAME,
+      const interaction = await createTimedGeminiInteraction('dossier', {
         system_instruction:
-          "Tu es un conservateur et historien spécialiste du jeu vidéo de niveau muséal. Tu réponds en français soutenu, précis et factuel, sans inventer de faux détails techniques. Tu relies toujours l'œuvre à l'histoire globale du médium et aux autres jeux de la collection fournis.",
+          "Tu es un conservateur et historien spécialiste du jeu vidéo de niveau muséal. Tu réponds en français clair, précis, concis et factuel, sans inventer de faux détails techniques. Tu relies toujours l'œuvre à l'histoire globale du médium et aux autres jeux de la collection fournis.",
         input: prompt,
-        store: false,
         response_format: {
           type: 'text',
           mime_type: 'application/json',
@@ -2111,20 +2206,18 @@ Rédige un dossier historique rigoureux, passionnant et sourcé en français cou
         HistoricalDossier,
         'gameId' | 'gameName' | 'generatedAt'
       >;
+      const nowIso = new Date().toISOString();
       const dossier: HistoricalDossier = {
         ...parsed,
+        dossierId: `dossier-${game.id}-${Date.now()}`,
+        focusAngle: trimmedAngle || undefined,
         gameId: game.id,
         gameName: game.name,
-        generatedAt: new Date().toISOString(),
+        generatedAt: nowIso,
       };
       return res.json({dossier});
     } catch (err) {
-      return res.status(500).json({
-        error:
-          err instanceof Error
-            ? err.message
-            : 'Erreur lors de la génération du dossier historique.',
-      });
+      return sendGeminiError(res, err, 'Erreur lors de la génération du dossier historique.');
     }
   });
 
@@ -2140,25 +2233,22 @@ Rédige un dossier historique rigoureux, passionnant et sourcé en français cou
         return res.status(400).json({error: 'Deux jeux sont nécessaires pour établir un parallèle.'});
       }
 
-      const ai = getGeminiClient();
       const prompt = `Mets en parallèle ces deux jeux de la collection Batocera sous l'angle de l'histoire du jeu vidéo :
 
 Jeu A : "${gameA.name}" (${gameA.systemName}, ${gameA.releaseYear ?? 'année inconnue'}, studio: ${gameA.developer ?? 'inconnu'}, éditeur: ${gameA.publisher ?? 'inconnu'}, genre: ${gameA.genre ?? 'inconnu'})
-Description A : ${gameA.desc}
+Description A : ${(gameA.desc || '').slice(0, 600)}
 
 Jeu B : "${gameB.name}" (${gameB.systemName}, ${gameB.releaseYear ?? 'année inconnue'}, studio: ${gameB.developer ?? 'inconnu'}, éditeur: ${gameB.publisher ?? 'inconnu'}, genre: ${gameB.genre ?? 'inconnu'})
-Description B : ${gameB.desc}
+Description B : ${(gameB.desc || '').slice(0, 600)}
 
 ${focusAxis ? `Angle prioritaire demandé : ${focusAxis}` : 'Analyse tous les points de convergence et de rupture pertinents (graphismes, game design, créateurs/studios, destin commercial, arcade/console, adaptations, contexte de sortie).'}
 
 Fais ressortir des liens intellectuels stimulants, concrets et instructifs pour redécouvrir ces deux œuvres.`;
 
-      const interaction = await ai.interactions.create({
-        model: MODEL_NAME,
+      const interaction = await createTimedGeminiInteraction('compare', {
         system_instruction:
-          "Tu es commissaire d'exposition d'un musée d'histoire du jeu vidéo. Compare deux œuvres avec rigueur historique, technique et culturelle en français.",
+          "Tu es commissaire d'exposition d'un musée d'histoire du jeu vidéo. Compare deux œuvres avec rigueur historique, technique et culturelle en français, de manière concise.",
         input: prompt,
-        store: false,
         response_format: {
           type: 'text',
           mime_type: 'application/json',
@@ -2197,13 +2287,12 @@ Fais ressortir des liens intellectuels stimulants, concrets et instructifs pour 
         ...parsed,
         gameAId: gameA.id,
         gameBId: gameB.id,
+        focusAxis: focusAxis || undefined,
+        createdAt: new Date().toISOString(),
       };
       return res.json({comparison});
     } catch (err) {
-      return res.status(500).json({
-        error:
-          err instanceof Error ? err.message : 'Erreur lors de la comparaison historique.',
-      });
+      return sendGeminiError(res, err, 'Erreur lors de la comparaison historique.');
     }
   });
 
@@ -2219,7 +2308,6 @@ Fais ressortir des liens intellectuels stimulants, concrets et instructifs pour 
         return res.status(400).json({error: 'Collection vide pour générer un quiz.'});
       }
 
-      const ai = getGeminiClient();
       const sample = games
         .slice(0, 35)
         .map(
@@ -2236,12 +2324,10 @@ ${theme ? `Thématique souhaitée : ${theme}` : 'Varie les angles : créateurs, 
 
 Chaque question doit citer un jeu exact de la liste (avec son gameId exact), proposer 4 options plausibles et donner une explication historique riche.`;
 
-      const interaction = await ai.interactions.create({
-        model: MODEL_NAME,
+      const interaction = await createTimedGeminiInteraction('quiz', {
         system_instruction:
           "Tu es maître de conférence en histoire du jeu vidéo. Crée des questions justes, surprenantes et éducatives en français, avec des distracteurs crédibles.",
         input: prompt,
-        store: false,
         response_format: {
           type: 'text',
           mime_type: 'application/json',
@@ -2297,40 +2383,50 @@ Chaque question doit citer un jeu exact de la liste (avec son gameId exact), pro
       const questions = JSON.parse(rawJson) as QuizQuestion[];
       return res.json({questions});
     } catch (err) {
-      return res.status(500).json({
-        error: err instanceof Error ? err.message : 'Erreur lors de la génération du quiz.',
-      });
+      return sendGeminiError(res, err, 'Erreur lors de la génération du quiz.');
     }
   });
 
   // Gemini History Specialist: Curate Thematic Exhibitions Across the User's Server
   app.post('/api/history/curate', async (req, res) => {
     try {
-      const {games} = req.body as {games?: GameRecord[]};
+      const {games, topic, focusAxis} = req.body as {
+        games?: Array<Partial<GameRecord>>;
+        topic?: string;
+        focusAxis?: string;
+      };
       if (!games || games.length < 2) {
         return res.status(400).json({error: 'Au moins 2 jeux sont nécessaires.'});
       }
 
-      const ai = getGeminiClient();
       const catalog = games
         .slice(0, 50)
         .map(
           (g) =>
-            `ID="${g.id}" | "${g.name}" (${g.systemName}, ${g.releaseYear ?? '?'}, ${g.developer ?? '?'}, ${g.genre ?? '?'})`
+            `ID="${g.id}" | "${g.name}" (${g.systemName || g.system || '?'}, ${g.releaseYear ?? '?'}, ${g.developer ?? '?'}, ${g.genre ?? '?'})`
         )
         .join('\n');
 
-      const prompt = `Observe cette collection Batocera et conçois 5 expositions thématiques muséales qui mettent ces jeux en parallèle sous un angle historique inattendu (évolution graphique, lignée de créateurs, batailles de la même année, portages arcade, succès/flops commerciaux, adaptations cinéma/séries) :
+      const trimmedTopic = topic?.trim();
+      const trimmedAxis = focusAxis?.trim() && focusAxis !== 'all' ? focusAxis.trim() : '';
+      const orientationLines = [
+        trimmedTopic ? `Sujet / fil conducteur demandé par l'utilisateur : « ${trimmedTopic} ».` : '',
+        trimmedAxis ? `Axe historique prioritaire : ${trimmedAxis}.` : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      const prompt = `Observe cette collection Batocera et conçois 4 expositions thématiques muséales concises qui mettent ces jeux en parallèle sous un angle historique captivant :
 ${catalog}
+
+${orientationLines || "Varie les angles : évolution graphique, lignée de créateurs, batailles de la même année, portages arcade, succès/flops commerciaux, adaptations cinéma/séries."}
 
 Utilise exclusivement les IDs de jeux présents dans la liste ci-dessus.`;
 
-      const interaction = await ai.interactions.create({
-        model: MODEL_NAME,
+      const interaction = await createTimedGeminiInteraction('curate', {
         system_instruction:
-          "Tu es commissaire d'exposition d'un musée du patrimoine vidéoludique. Tu conçois des parcours transversaux captivants en français.",
+          "Tu es commissaire d'exposition d'un musée du patrimoine vidéoludique. Tu conçois des parcours transversaux captivants et concis en français.",
         input: prompt,
-        store: false,
         response_format: {
           type: 'text',
           mime_type: 'application/json',
@@ -2365,46 +2461,54 @@ Utilise exclusivement les IDs de jeux présents dans la liste ci-dessus.`;
       });
 
       const rawJson = interaction.output_text?.trim() || '[]';
-      const exhibitions = JSON.parse(rawJson) as CuratedExhibition[];
+      const parsedExhibitions = JSON.parse(rawJson) as CuratedExhibition[];
+      const stamp = Date.now();
+      const createdAt = new Date(stamp).toISOString();
+      const exhibitions: CuratedExhibition[] = parsedExhibitions.map((ex, idx) => ({
+        ...ex,
+        id: `expo-${stamp}-${idx}`,
+        topic: trimmedTopic || undefined,
+        createdAt,
+      }));
       return res.json({exhibitions});
     } catch (err) {
-      return res.status(500).json({
-        error:
-          err instanceof Error ? err.message : "Erreur lors de la création des expositions.",
-      });
+      return sendGeminiError(res, err, 'Erreur lors de la création des expositions.');
     }
   });
 
   // Gemini History Specialist: Generate Verified Historical Anecdotes for the User's Collection
   app.post('/api/history/anecdotes', async (req, res) => {
     try {
-      const {games, category} = req.body as {games?: GameRecord[]; category?: string};
+      const {games, category, topic} = req.body as {
+        games?: Array<Partial<GameRecord>>;
+        category?: string;
+        topic?: string;
+      };
       if (!games || games.length === 0) {
         return res.status(400).json({error: 'Collection vide pour générer des anecdotes.'});
       }
 
-      const ai = getGeminiClient();
       const sample = games
         .slice(0, 35)
         .map(
           (g) =>
-            `ID="${g.id}" | "${g.name}" (${g.systemName}, ${g.releaseYear ?? '?'}, studio: ${g.developer ?? '?'}, genre: ${g.genre ?? '?'})`
+            `ID="${g.id}" | "${g.name}" (${g.systemName || g.system || '?'}, ${g.releaseYear ?? '?'}, studio: ${g.developer ?? '?'}, genre: ${g.genre ?? '?'})`
         )
         .join('\n');
 
-      const prompt = `Sélectionne 8 jeux variés dans cette collection Batocera et partage pour chacun une anecdote historique vraie, méconnue et documentée (secret de développement, bug devenu culte, anecdote technique ou matérielle, histoire de studio, censure, flop/succès inattendu ou clin d'œil cinéma) :
+      const trimmedTopic = topic?.trim();
+      const prompt = `Sélectionne 6 jeux variés dans cette collection Batocera et partage pour chacun une anecdote historique vraie, méconnue et documentée (secret de développement, bug devenu culte, anecdote technique ou matérielle, histoire de studio, censure, flop/succès inattendu ou clin d'œil cinéma) :
 ${sample}
 
 ${category && category !== 'all' ? `Privilégie l'angle : ${category}` : 'Varie les catégories : Game Design, Technique, Culture, Secret, Studio, Commercial.'}
+${trimmedTopic ? `Orientation / sujet demandé : « ${trimmedTopic} ».` : ''}
 
 Utilise exclusivement les gameId et gameName exacts de la liste fournie.`;
 
-      const interaction = await ai.interactions.create({
-        model: MODEL_NAME,
+      const interaction = await createTimedGeminiInteraction('anecdotes', {
         system_instruction:
-          "Tu es historien du jeu vidéo et archiviste muséal. Tu rédiges des anecdotes véridiques, précises et captivantes en français sans jamais inventer de faux faits.",
+          "Tu es historien du jeu vidéo et archiviste muséal. Tu rédiges des anecdotes véridiques, précises et concises en français sans jamais inventer de faux faits.",
         input: prompt,
-        store: false,
         response_format: {
           type: 'text',
           mime_type: 'application/json',
@@ -2432,23 +2536,26 @@ Utilise exclusivement les gameId et gameName exacts de la liste fournie.`;
       const rawJson = interaction.output_text?.trim() || '[]';
       const parsed = JSON.parse(rawJson) as AnecdoteEntry[];
       const gameMap = new Map(games.map((g) => [g.id, g]));
+      const stamp = Date.now();
+      const createdAt = new Date(stamp).toISOString();
       const enriched = parsed.map((item, idx) => {
         const ref = gameMap.get(item.gameId);
         return {
           ...item,
-          id: item.id || `anec-${Date.now()}-${idx}`,
+          id: `anec-${stamp}-${idx}`,
           systemName: ref?.systemName,
           releaseYear: ref?.releaseYear,
+          topic: trimmedTopic || undefined,
+          createdAt,
         };
       });
       return res.json({anecdotes: enriched});
     } catch (err) {
-      return res.status(500).json({
-        error:
-          err instanceof Error
-            ? err.message
-            : 'Erreur lors de la génération des anecdotes historiques.',
-      });
+      return sendGeminiError(
+        res,
+        err,
+        'Erreur lors de la génération des anecdotes historiques.'
+      );
     }
   });
 

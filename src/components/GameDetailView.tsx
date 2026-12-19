@@ -1,10 +1,11 @@
-import React, {useEffect, useMemo, useState} from 'react';
+import React, {useEffect, useMemo, useRef, useState} from 'react';
 import {
   ArrowLeft,
   BookOpen,
   Check,
   ChevronDown,
   ChevronUp,
+  Download,
   ExternalLink,
   Film,
   GitCompareArrows,
@@ -15,10 +16,16 @@ import {
   Play,
   RefreshCw,
   Sparkles,
+  Square,
+  Trash2,
   Tv,
+  Volume2,
+  X,
 } from 'lucide-react';
 import {useResolvedMediaUrl} from '../hooks/useResolvedMediaUrl';
+import {useSpeechReader} from '../hooks/useSpeechReader';
 import {apiUrl} from '../lib/apiClient';
+import {exportDossierPdf} from '../lib/pdfExport';
 import type {
   BatoceraConnectionConfig,
   ChiptuneAlbum,
@@ -32,6 +39,7 @@ interface GameDetailViewProps {
   game: GameRecord;
   allGames: GameRecord[];
   cachedDossier?: HistoricalDossier;
+  archivedDossiers?: HistoricalDossier[];
   connectionConfig: BatoceraConnectionConfig;
   activeTrack?: ChiptuneTrack | null;
   isPlayingAudio?: boolean;
@@ -42,6 +50,7 @@ interface GameDetailViewProps {
   onSelectGame: (game: GameRecord) => void;
   onUpdateGame: (updated: GameRecord) => Promise<void>;
   onDossierLoaded: (dossier: HistoricalDossier) => Promise<void>;
+  onDeleteDossier?: (dossier: HistoricalDossier) => Promise<void>;
   onCompareWith: (gameA: GameRecord, gameB?: GameRecord) => void;
 }
 
@@ -49,6 +58,7 @@ export const GameDetailView: React.FC<GameDetailViewProps> = ({
   game,
   allGames,
   cachedDossier,
+  archivedDossiers = [],
   connectionConfig,
   activeTrack,
   isPlayingAudio,
@@ -59,6 +69,7 @@ export const GameDetailView: React.FC<GameDetailViewProps> = ({
   onSelectGame,
   onUpdateGame,
   onDossierLoaded,
+  onDeleteDossier,
   onCompareWith,
 }) => {
   const [activeTab, setActiveTab] = useState<'fiche' | 'history' | 'parallels' | 'notes'>('fiche');
@@ -67,6 +78,11 @@ export const GameDetailView: React.FC<GameDetailViewProps> = ({
   const [dossier, setDossier] = useState<HistoricalDossier | undefined>(cachedDossier);
   const [loadingDossier, setLoadingDossier] = useState(false);
   const [dossierError, setDossierError] = useState<string | null>(null);
+  const [dossierFocus, setDossierFocus] = useState('');
+  const [showRegenForm, setShowRegenForm] = useState(false);
+  const [confirmDeleteDossier, setConfirmDeleteDossier] = useState(false);
+  const dossierAbortRef = useRef<AbortController | null>(null);
+  const speech = useSpeechReader();
   const [launchStatus, setLaunchStatus] = useState<string | null>(null);
   const [noteDraft, setNoteDraft] = useState(game.personalNote || '');
   const [noteSaved, setNoteSaved] = useState(false);
@@ -79,9 +95,25 @@ export const GameDetailView: React.FC<GameDetailViewProps> = ({
   const resolvedVideo = useResolvedMediaUrl(game.video);
   const resolvedManual = useResolvedMediaUrl(game.manual);
 
+  const youtubeSearchUrl = useMemo(() => {
+    const q = `${game.name} ${game.systemName} gameplay`.trim();
+    return `https://www.youtube.com/results?search_query=${encodeURIComponent(q)}`;
+  }, [game.name, game.systemName]);
+
+  const gameDossierList = useMemo(() => {
+    const list = archivedDossiers.length > 0 ? archivedDossiers : cachedDossier ? [cachedDossier] : [];
+    return [...list].sort((a, b) => (b.generatedAt || '').localeCompare(a.generatedAt || ''));
+  }, [archivedDossiers, cachedDossier]);
+
   useEffect(() => {
+    dossierAbortRef.current?.abort();
+    dossierAbortRef.current = null;
+    speech.stop();
+    setLoadingDossier(false);
     setDossier(cachedDossier);
     setDossierError(null);
+    setShowRegenForm(false);
+    setConfirmDeleteDossier(false);
     setMediaMode('image');
     setNoteDraft(game.personalNote || '');
     setLaunchStatus(null);
@@ -90,7 +122,14 @@ export const GameDetailView: React.FC<GameDetailViewProps> = ({
     setAudioTracks([]);
     setAudioError(null);
     setVideoFailed(false);
-  }, [game.id, cachedDossier, game.personalNote]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [game.id, game.personalNote]);
+
+  useEffect(() => {
+    if (!dossier && cachedDossier) {
+      setDossier(cachedDossier);
+    }
+  }, [cachedDossier, dossier]);
 
   const audioMachineGroups = useMemo(() => {
     const groups: Array<{
@@ -178,29 +217,69 @@ export const GameDetailView: React.FC<GameDetailViewProps> = ({
     }
   };
 
-  const fetchHistoricalDossier = async () => {
+  const cancelDossierGeneration = () => {
+    dossierAbortRef.current?.abort();
+    dossierAbortRef.current = null;
+    setLoadingDossier(false);
+  };
+
+  const fetchHistoricalDossier = async (overrideAngle?: string) => {
     setLoadingDossier(true);
     setDossierError(null);
+    const controller = new AbortController();
+    dossierAbortRef.current = controller;
+
     try {
+      const peers = allGames
+        .filter((g) => g.id !== game.id)
+        .map((g) => {
+          let score = Math.random() * 0.4;
+          if (game.developer && g.developer === game.developer) score += 4;
+          if (game.releaseYear && g.releaseYear && Math.abs(g.releaseYear - game.releaseYear) <= 1) {
+            score += 3;
+          }
+          if (game.genre && g.genre === game.genre) score += 2;
+          if (game.system === g.system) score += 1.5;
+          return {g, score};
+        })
+        .sort((a, b) => b.score - a.score)
+        .slice(0, 45)
+        .map(({g}) => ({
+          id: g.id,
+          name: g.name,
+          systemName: g.systemName,
+          releaseYear: g.releaseYear,
+          developer: g.developer,
+          genre: g.genre,
+        }));
+
+      const chosenAngle = (overrideAngle ?? dossierFocus).trim();
       const res = await fetch(apiUrl('/api/history/dossier'), {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
+        signal: controller.signal,
         body: JSON.stringify({
-          game,
-          catalogContext: allGames.map((g) => ({
-            id: g.id,
-            name: g.name,
-            systemName: g.systemName,
-            releaseYear: g.releaseYear,
-            developer: g.developer,
-            genre: g.genre,
-          })),
+          game: {
+            id: game.id,
+            name: game.name,
+            system: game.system,
+            systemName: game.systemName,
+            releaseYear: game.releaseYear,
+            developer: game.developer,
+            publisher: game.publisher,
+            genre: game.genre,
+            desc: game.desc,
+          },
+          focusAngle: chosenAngle || undefined,
+          catalogContext: peers,
         }),
       });
       const ct = res.headers.get('content-type') || '';
       if (!ct.includes('application/json')) {
         setDossierError(
-          "La génération d'éléments historiques par IA nécessite le serveur Node (avec clé Gemini configurée)."
+          res.status === 524
+            ? 'Délai dépassé (HTTP 524). Réessayez avec une orientation plus ciblée.'
+            : "La génération d'éléments historiques par IA nécessite le serveur Node (avec clé Gemini configurée)."
         );
         return;
       }
@@ -210,10 +289,14 @@ export const GameDetailView: React.FC<GameDetailViewProps> = ({
         return;
       }
       setDossier(data.dossier);
+      setShowRegenForm(false);
       await onDossierLoaded(data.dossier);
-    } catch {
-      setDossierError('Connexion au serveur requise pour générer un nouveau dossier.');
+    } catch (err) {
+      if ((err as Error).name !== 'AbortError') {
+        setDossierError('Connexion au serveur requise pour générer un nouveau dossier.');
+      }
     } finally {
+      dossierAbortRef.current = null;
       setLoadingDossier(false);
     }
   };
@@ -249,9 +332,6 @@ export const GameDetailView: React.FC<GameDetailViewProps> = ({
 
   const openHistoryTab = (tab: 'history' | 'parallels') => {
     setActiveTab(tab);
-    if (!dossier && !loadingDossier) {
-      void fetchHistoricalDossier();
-    }
   };
 
   return (
@@ -298,33 +378,60 @@ export const GameDetailView: React.FC<GameDetailViewProps> = ({
           <div className="overflow-hidden rounded-xl border border-[#94A3C4]/15 bg-[#0E1628]">
             {mediaMode === 'video' ? (
               resolvedVideo && !videoFailed ? (
-                <div className="aspect-[4/3] bg-black">
-                  <video
-                    src={resolvedVideo}
-                    controls
-                    autoPlay
-                    playsInline
-                    onError={() => setVideoFailed(true)}
-                    className="h-full w-full object-contain"
-                  />
+                <div className="bg-black">
+                  <div className="aspect-[4/3]">
+                    <video
+                      src={resolvedVideo}
+                      controls
+                      autoPlay
+                      playsInline
+                      onError={() => setVideoFailed(true)}
+                      className="h-full w-full object-contain"
+                    />
+                  </div>
+                  <div className="flex items-center justify-end bg-[#070B14] px-3 py-1.5 border-t border-[#94A3C4]/12">
+                    <a
+                      href={youtubeSearchUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[#FB7185] hover:underline"
+                    >
+                      <ExternalLink className="h-3 w-3" />
+                      <span>Rechercher sur YouTube</span>
+                    </a>
+                  </div>
                 </div>
               ) : (
-                <div className="aspect-[4/3] flex flex-col items-center justify-center gap-2 bg-[#070B14] p-4 text-center text-xs">
-                  <p className="text-[#EEF2FA] font-medium">Vidéo non accessible</p>
-                  <p className="text-[11px] text-[#94A3C4]">
+                <div className="aspect-[4/3] flex flex-col items-center justify-center gap-2.5 bg-[#070B14] p-4 text-center text-xs">
+                  <Film className="h-6 w-6 text-[#FB7185]" />
+                  <p className="text-[#EEF2FA] font-medium">
+                    {!resolvedVideo ? 'Aucune vidéo locale pour ce jeu' : 'Vidéo non accessible'}
+                  </p>
+                  <p className="text-[11px] text-[#94A3C4] max-w-[260px]">
                     {!resolvedVideo
-                      ? 'Configurez l’URL HTTP publique du serveur ou autorisez la lecture du dossier local.'
+                      ? 'Vous pouvez rechercher un gameplay directement sur YouTube.'
                       : 'Le serveur Batocera ou le format vidéo ne répond pas.'}
                   </p>
-                  {onOpenSettings && (
-                    <button
-                      type="button"
-                      onClick={onOpenSettings}
-                      className="min-h-[36px] rounded-lg border border-[#5EA2F8]/45 px-3 text-xs text-[#5EA2F8]"
+                  <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                    <a
+                      href={youtubeSearchUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="min-h-[36px] inline-flex items-center gap-1.5 rounded-lg bg-[#FB7185] px-3.5 text-xs font-semibold text-[#060B16] hover:bg-[#FDA4AF]"
                     >
-                      Ouvrir Paramètres
-                    </button>
-                  )}
+                      <ExternalLink className="h-3.5 w-3.5" />
+                      <span>Rechercher sur YouTube</span>
+                    </a>
+                    {onOpenSettings && (
+                      <button
+                        type="button"
+                        onClick={onOpenSettings}
+                        className="min-h-[36px] rounded-lg border border-[#5EA2F8]/45 px-3 text-xs text-[#5EA2F8]"
+                      >
+                        Paramètres
+                      </button>
+                    )}
+                  </div>
                 </div>
               )
             ) : mediaMode === 'manual' ? (
@@ -648,34 +755,246 @@ export const GameDetailView: React.FC<GameDetailViewProps> = ({
           {(activeTab === 'history' || activeTab === 'parallels') && (
             <div className="space-y-2.5">
               {loadingDossier ? (
-                <div className="rounded-xl border border-[#94A3C4]/15 bg-[#0E1628] p-6 text-center space-y-2">
+                <div className="rounded-xl border border-[#94A3C4]/15 bg-[#0E1628] p-6 text-center space-y-3">
                   <Sparkles className="mx-auto h-5 w-5 text-[#5EA2F8] animate-pulse" />
-                  <p className="text-xs text-[#EEF2FA]">Rédaction du dossier historique…</p>
-                </div>
-              ) : dossierError ? (
-                <div className="rounded-xl border border-[#E07A5F]/40 bg-[#E07A5F]/10 p-3.5 space-y-2">
-                  <p className="text-xs text-[#EEF2FA]">{dossierError}</p>
+                  <p className="text-xs text-[#EEF2FA]">
+                    Rédaction du dossier historique{dossierFocus.trim() ? ` (« ${dossierFocus.trim()} »)` : ''}…
+                  </p>
                   <button
                     type="button"
-                    onClick={fetchHistoricalDossier}
-                    className="min-h-[38px] rounded-lg bg-[#5EA2F8] px-3 text-xs font-semibold text-[#060B16]"
+                    onClick={cancelDossierGeneration}
+                    className="min-h-[34px] inline-flex items-center gap-1.5 rounded-lg border border-[#E07A5F]/45 bg-[#E07A5F]/12 px-3 text-xs font-medium text-[#EEF2FA]"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                    <span>Annuler</span>
+                  </button>
+                </div>
+              ) : dossierError ? (
+                <div className="rounded-xl border border-[#E07A5F]/40 bg-[#E07A5F]/10 p-3.5 space-y-2.5">
+                  <p className="text-xs text-[#EEF2FA] leading-relaxed">{dossierError}</p>
+                  <button
+                    type="button"
+                    onClick={() => void fetchHistoricalDossier()}
+                    className="min-h-[36px] rounded-lg bg-[#5EA2F8] px-3 text-xs font-semibold text-[#060B16]"
                   >
                     Réessayer
                   </button>
                 </div>
-              ) : !dossier ? (
-                <div className="rounded-xl border border-[#94A3C4]/15 bg-[#0E1628] p-5 text-center">
+              ) : !dossier || showRegenForm ? (
+                <div className="rounded-xl border border-[#94A3C4]/15 bg-[#0E1628] p-4 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-[#EEF2FA]">
+                      {dossier ? 'Régénérer avec un nouvel angle' : 'Générer le dossier historique'}
+                    </span>
+                    {dossier && (
+                      <button
+                        type="button"
+                        onClick={() => setShowRegenForm(false)}
+                        className="text-[11px] text-[#94A3C4] hover:text-[#EEF2FA]"
+                      >
+                        Fermer
+                      </button>
+                    )}
+                  </div>
+                  <input
+                    type="text"
+                    value={dossierFocus}
+                    onChange={(e) => setDossierFocus(e.target.value)}
+                    placeholder="Angle souhaité (ex. développement, musique FM, accueil critique…)"
+                    className="min-h-[38px] w-full rounded-lg border border-[#94A3C4]/20 bg-[#070B14] px-3 text-xs text-[#EEF2FA] placeholder:text-[#94A3C4]/55 focus:border-[#5EA2F8] focus:outline-none"
+                  />
+                  <div className="flex flex-wrap gap-1.5">
+                    {[
+                      'Histoire complète',
+                      'Coulisses & développement',
+                      'Technique & graphismes',
+                      'Succès & héritage',
+                      'Arcade vs Console',
+                    ].map((preset) => (
+                      <button
+                        key={preset}
+                        type="button"
+                        onClick={() =>
+                          setDossierFocus(preset === 'Histoire complète' ? '' : preset)
+                        }
+                        className={`min-h-[30px] rounded-lg px-2.5 text-[11px] font-medium ${
+                          (preset === 'Histoire complète' && !dossierFocus.trim()) ||
+                          dossierFocus === preset
+                            ? 'bg-[#5EA2F8] text-[#060B16]'
+                            : 'border border-[#94A3C4]/15 bg-[#070B14] text-[#94A3C4] hover:text-[#EEF2FA]'
+                        }`}
+                      >
+                        {preset}
+                      </button>
+                    ))}
+                  </div>
                   <button
                     type="button"
-                    onClick={fetchHistoricalDossier}
-                    className="min-h-[40px] inline-flex items-center gap-1.5 rounded-lg bg-[#5EA2F8] px-4 text-xs font-semibold text-[#060B16]"
+                    onClick={() => void fetchHistoricalDossier()}
+                    className="min-h-[38px] w-full sm:w-auto inline-flex items-center justify-center gap-1.5 rounded-lg bg-[#5EA2F8] px-4 text-xs font-semibold text-[#060B16] hover:bg-[#77B2FA]"
                   >
                     <Sparkles className="h-3.5 w-3.5" />
-                    <span>Générer le dossier historique</span>
+                    <span>{dossier ? 'Régénérer le dossier' : 'Générer le dossier'}</span>
                   </button>
                 </div>
               ) : activeTab === 'history' ? (
-                <div className="space-y-2">
+                <div className="space-y-2.5">
+                  {/* Archived versions selector + Action toolbar */}
+                  <div className="rounded-xl border border-[#94A3C4]/15 bg-[#0E1628] p-2.5 space-y-2">
+                    {gameDossierList.length > 1 && (
+                      <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-1">
+                        {gameDossierList.map((item, idx) => {
+                          const itemKey = item.dossierId || `${item.gameId}::${item.generatedAt}`;
+                          const activeKey = dossier.dossierId || `${dossier.gameId}::${dossier.generatedAt}`;
+                          const isCurrent = itemKey === activeKey;
+                          const dateStr = item.generatedAt
+                            ? new Date(item.generatedAt).toLocaleDateString('fr-FR', {
+                                day: '2-digit',
+                                month: '2-digit',
+                              })
+                            : '';
+                          return (
+                            <button
+                              key={itemKey}
+                              type="button"
+                              onClick={() => {
+                                speech.stop();
+                                setConfirmDeleteDossier(false);
+                                setDossier(item);
+                              }}
+                              className={`min-h-[28px] rounded-lg px-2.5 text-[11px] font-medium whitespace-nowrap shrink-0 ${
+                                isCurrent
+                                  ? 'bg-[#5EA2F8] text-[#060B16]'
+                                  : 'border border-[#94A3C4]/15 bg-[#070B14] text-[#94A3C4] hover:text-[#EEF2FA]'
+                              }`}
+                            >
+                              {item.focusAngle || `Version ${gameDossierList.length - idx}`}
+                              {dateStr ? ` · ${dateStr}` : ''}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {speech.supported && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const fullText = [
+                                  dossier.gameName,
+                                  dossier.eraContext,
+                                  dossier.creatorsAndStudio.studioStory,
+                                  dossier.graphicsAndTech.hardwareNotes,
+                                  dossier.graphicsAndTech.visualInnovations,
+                                  dossier.gameDesignEvolution.coreMechanics,
+                                  dossier.gameDesignEvolution.legacyAndInfluence,
+                                  dossier.commercialFate.verdictLabel,
+                                  dossier.commercialFate.explanation,
+                                  dossier.arcadeVsConsole.comparison,
+                                  dossier.mediaAdaptations.details,
+                                  ...dossier.anecdotes.map((a) => `${a.title}. ${a.detail}`),
+                                ].join('. ');
+                                speech.toggleSpeak(
+                                  dossier.dossierId || dossier.gameId,
+                                  fullText
+                                );
+                              }}
+                              className="min-h-[32px] inline-flex items-center gap-1.5 rounded-lg border border-[#34D399]/35 bg-[#34D399]/10 px-2.5 text-[11px] font-medium text-[#34D399] hover:bg-[#34D399]/20"
+                            >
+                              {speech.activeId === (dossier.dossierId || dossier.gameId) &&
+                              !speech.paused ? (
+                                <Pause className="h-3.5 w-3.5" />
+                              ) : (
+                                <Volume2 className="h-3.5 w-3.5" />
+                              )}
+                              <span>
+                                {speech.activeId === (dossier.dossierId || dossier.gameId)
+                                  ? speech.paused
+                                    ? 'Reprendre'
+                                    : 'Pause'
+                                  : 'Lire'}
+                              </span>
+                            </button>
+                            {speech.activeId === (dossier.dossierId || dossier.gameId) && (
+                              <button
+                                type="button"
+                                onClick={speech.stop}
+                                className="min-h-[32px] inline-flex items-center gap-1 rounded-lg border border-[#94A3C4]/20 px-2 text-[11px] text-[#94A3C4] hover:text-[#EEF2FA]"
+                                title="Arrêter la lecture"
+                              >
+                                <Square className="h-3 w-3" />
+                              </button>
+                            )}
+                          </>
+                        )}
+
+                        <button
+                          type="button"
+                          onClick={() => exportDossierPdf(dossier, game)}
+                          className="min-h-[32px] inline-flex items-center gap-1.5 rounded-lg border border-[#5EA2F8]/35 bg-[#5EA2F8]/10 px-2.5 text-[11px] font-medium text-[#5EA2F8] hover:bg-[#5EA2F8]/20"
+                        >
+                          <Download className="h-3.5 w-3.5" />
+                          <span>PDF</span>
+                        </button>
+
+                        {onDeleteDossier && (
+                          confirmDeleteDossier ? (
+                            <div className="inline-flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  speech.stop();
+                                  await onDeleteDossier(dossier);
+                                  const rest = gameDossierList.filter(
+                                    (d) =>
+                                      (d.dossierId || `${d.gameId}::${d.generatedAt}`) !==
+                                      (dossier.dossierId || `${dossier.gameId}::${dossier.generatedAt}`)
+                                  );
+                                  setDossier(rest[0]);
+                                  setConfirmDeleteDossier(false);
+                                }}
+                                className="min-h-[32px] rounded-lg bg-[#E07A5F] px-2.5 text-[11px] font-semibold text-[#060B16]"
+                              >
+                                Confirmer
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteDossier(false)}
+                                className="min-h-[32px] rounded-lg border border-[#94A3C4]/20 px-2 text-[11px] text-[#94A3C4]"
+                              >
+                                Non
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteDossier(true)}
+                              className="min-h-[32px] inline-flex items-center gap-1 rounded-lg border border-[#E07A5F]/35 bg-[#E07A5F]/10 px-2.5 text-[11px] font-medium text-[#E07A5F] hover:bg-[#E07A5F]/20"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                              <span>Supprimer</span>
+                            </button>
+                          )
+                        )}
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setConfirmDeleteDossier(false);
+                          setShowRegenForm(true);
+                        }}
+                        className="min-h-[32px] inline-flex items-center gap-1.5 text-[11px] font-medium text-[#94A3C4] hover:text-[#5EA2F8]"
+                      >
+                        <RefreshCw className="h-3 w-3" />
+                        <span>Nouvel angle</span>
+                      </button>
+                    </div>
+                  </div>
+
                   {[
                     {
                       key: 'era',
@@ -768,6 +1087,16 @@ export const GameDetailView: React.FC<GameDetailViewProps> = ({
                       </div>
                     );
                   })}
+                  <div className="flex justify-end pt-1">
+                    <button
+                      type="button"
+                      onClick={() => setShowRegenForm(true)}
+                      className="min-h-[32px] inline-flex items-center gap-1.5 text-[11px] font-medium text-[#94A3C4] hover:text-[#5EA2F8]"
+                    >
+                      <RefreshCw className="h-3 w-3" />
+                      <span>Nouvel angle (archivé en plus)</span>
+                    </button>
+                  </div>
                 </div>
               )}
             </div>
